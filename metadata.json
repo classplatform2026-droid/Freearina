@@ -1,0 +1,6 @@
+{
+  "name": "CHAOS ARENA",
+  "description": "A chaotic, colorful low-poly 3D multiplayer FPS party game for mobile and desktop browsers.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
