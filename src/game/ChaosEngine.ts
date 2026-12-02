@@ -62,6 +62,17 @@ import {
   RAPIDS_STATION,
   evaluateRapidsTrack,
   getRapidsSeatTransform,
+  FERRIS_CABIN_COUNT,
+  FERRIS_HUB,
+  FERRIS_MAX_PER_CABIN,
+  FERRIS_PLATFORM,
+  FerrisPosture,
+  TimeOfDayMode,
+  findFreeSlotInCabin,
+  getBottomFerrisCabin,
+  getCabinOccupancy,
+  getFerrisSlotTransform,
+  getNextDockThetaForCabin,
   GameMode,
   KART_CHECKPOINT_COUNT,
   KART_COLOR_PRESETS,
@@ -82,11 +93,12 @@ import {
 } from '../shared/gameConfig';
 import { buildBuildingsAndDoors, DoorVisual } from '../world/buildings';
 import { CityFeatures3DHandle, buildCityFeatures3D } from '../world/cityFeatures3D';
-import { buildWorldLighting } from '../world/lighting';
+import { WorldLightingRefs, buildWorldLighting } from '../world/lighting';
 import { ParkVisualRefs, buildInteractivePark } from '../world/parkInteractive';
 import { AnimatedWorldProps, buildPropsAndLandmarks } from '../world/props';
 import { Rides3DHandle, buildRides3D } from '../world/rides3D';
 import { Rapids3DHandle, buildRapids3D } from '../world/rapids3D';
+import { Ferris3DHandle, buildFerrisWheel3D } from '../world/ferris3D';
 import { KartCircuit3DHandle, buildKartCircuit3D } from '../world/kartTrack3D';
 import { buildRoadNetwork } from '../world/roads';
 import { buildTerrain } from '../world/terrain';
@@ -148,6 +160,13 @@ export interface LocalHudSnapshot {
   rideCountdown: number;
   rideThirdPerson: boolean;
   rideCanExit: boolean;
+  isFerrisRide: boolean;
+  ferrisCabinNumber: number;
+  ferrisCabinRiders: number;
+  ferrisPosture: FerrisPosture;
+  ferrisDoorOpen: boolean;
+  ferrisExitRequested: boolean;
+  ferrisAltitudeMeters: number;
   inKart: boolean;
   kartId: string | null;
   kartColorId: string | null;
@@ -386,16 +405,26 @@ export class ChaosEngine {
   private wasGroundedPrev = true;
   private prevSkateSurfaceY = 0;
 
-  // Extreme Amusement Park Rides (Mega Roller Coaster, Free Fall Tower & Extreme Water Rapids)
+  // Extreme Amusement Park Rides (Mega Roller Coaster, Free Fall Tower, Extreme Water Rapids & Giant Ferris Wheel)
+  private lightingRefs!: WorldLightingRefs;
   private ridesVisuals!: Rides3DHandle;
   private rapidsVisuals!: Rapids3DHandle;
+  private ferrisVisuals!: Ferris3DHandle;
   private ridesState: RidesStateSnapshot = createInitialRidesState();
-  private localRideSeat: { ride: 'coaster' | 'tower' | 'rapids'; seatIndex: number } | null = null;
+  private localRideSeat: {
+    ride: 'coaster' | 'tower' | 'rapids' | 'ferris';
+    seatIndex: number;
+    cabinIndex?: number;
+  } | null = null;
   private rideThirdPerson = false;
   private rideLookOffsetYaw = 0;
   private rideLookOffsetPitch = 0;
   private coasterSInterp = 0;
   private towerHeightInterp = TOWER_POS.minHeight;
+  private ferrisThetaInterp = 0;
+  private ferrisSwayInterp = 0;
+  private ferrisDoorInterp = 0;
+  private ferrisAutoDockCooldown = 0;
   private rapidsInterp = {
     x: RAPIDS_STATION.dockCenterX,
     y: RAPIDS_STATION.dockCenterY + 0.04,
@@ -534,6 +563,7 @@ export class ChaosEngine {
     this.shadowTex = createContactShadowTexture();
 
     const lightRefs = buildWorldLighting(this.scene, this.renderer, this.isSoftwareGl);
+    this.lightingRefs = lightRefs;
     this.keyLight = lightRefs.keyLight;
     this.clouds = lightRefs.clouds;
 
@@ -551,6 +581,7 @@ export class ChaosEngine {
     this.cityVisuals = buildCityFeatures3D(this.scene, maxAniso);
     this.ridesVisuals = buildRides3D(this.scene, maxAniso);
     this.rapidsVisuals = buildRapids3D(this.scene, maxAniso, this.isSoftwareGl);
+    this.ferrisVisuals = buildFerrisWheel3D(this.scene, maxAniso);
     this.circuitVisuals = buildKartCircuit3D(this.scene, maxAniso);
     this.kartVisuals = [];
     for (let i = 0; i < KART_MAX_COUNT; i++) {
@@ -779,6 +810,7 @@ export class ChaosEngine {
     this.kartTouchInput = { steer: 0, throttle: 0, brake: 0, handbrake: false, boost: false };
     sound.updateKartEngine(false, 0, false, false);
     sound.updateRapidsAudio(false, 0, false, false);
+    sound.updateFerrisAudio(false, 0, 0, false);
     if (this.localThirdPersonAvatar) this.localThirdPersonAvatar.root.visible = false;
     if (this.parkState.ball.holderId === this.localPlayerId) {
       this.parkState.ball.holderId = null;
@@ -813,6 +845,7 @@ export class ChaosEngine {
     this.kartTouchInput = { steer: 0, throttle: 0, brake: 0, handbrake: false, boost: false };
     sound.updateKartEngine(false, 0, false, false);
     sound.updateRapidsAudio(false, 0, false, false);
+    sound.updateFerrisAudio(false, 0, 0, false);
     this.overlayOpen = false;
     if (this.localThirdPersonAvatar) this.localThirdPersonAvatar.root.visible = false;
     this.clearPracticeDummies();
@@ -847,6 +880,9 @@ export class ChaosEngine {
     };
     this.coasterSInterp = 0;
     this.towerHeightInterp = TOWER_POS.minHeight;
+    this.ferrisThetaInterp = this.ridesState.ferris.theta;
+    this.ferrisSwayInterp = 0;
+    this.ferrisDoorInterp = 0;
     this.rapidsInterp.x = this.ridesState.rapids.raft.x;
     this.rapidsInterp.y = this.ridesState.rapids.raft.y;
     this.rapidsInterp.z = this.ridesState.rapids.raft.z;
@@ -892,6 +928,9 @@ export class ChaosEngine {
     };
     this.coasterSInterp = 0;
     this.towerHeightInterp = TOWER_POS.minHeight;
+    this.ferrisThetaInterp = this.ridesState.ferris.theta;
+    this.ferrisSwayInterp = 0;
+    this.ferrisDoorInterp = 0;
     this.rapidsInterp.x = this.ridesState.rapids.raft.x;
     this.rapidsInterp.y = this.ridesState.rapids.raft.y;
     this.rapidsInterp.z = this.ridesState.rapids.raft.z;
@@ -1037,6 +1076,7 @@ export class ChaosEngine {
 
     if (ridesState) {
       const prevRapids = this.ridesState.rapids;
+      const prevFerris = this.ridesState.ferris;
       this.ridesState = {
         coaster: {
           ...ridesState.coaster,
@@ -1055,8 +1095,20 @@ export class ChaosEngine {
               },
             }
           : prevRapids,
+        ferris: ridesState.ferris
+          ? {
+              ...ridesState.ferris,
+              occupants: Object.fromEntries(
+                Object.entries(ridesState.ferris.occupants || {}).map(([k, v]) => [k, { ...v }])
+              ),
+            }
+          : prevFerris,
       };
-      let foundRide: { ride: 'coaster' | 'tower' | 'rapids'; seatIndex: number } | null = null;
+      let foundRide: {
+        ride: 'coaster' | 'tower' | 'rapids' | 'ferris';
+        seatIndex: number;
+        cabinIndex?: number;
+      } | null = null;
       for (const [sid, pid] of Object.entries(this.ridesState.coaster.seats)) {
         if (pid === localId) {
           foundRide = { ride: 'coaster', seatIndex: Number(sid.split('-')[1]) || 0 };
@@ -1077,6 +1129,12 @@ export class ChaosEngine {
             foundRide = { ride: 'rapids', seatIndex: Number(sid.split('-')[1]) || 0 };
             break;
           }
+        }
+      }
+      if (!foundRide && this.ridesState.ferris?.occupants) {
+        const fOcc = this.ridesState.ferris.occupants[localId];
+        if (fOcc) {
+          foundRide = { ride: 'ferris', seatIndex: fOcc.slotIndex, cabinIndex: fOcc.cabinIndex };
         }
       }
       if (!foundRide && this.localRideSeat) {
@@ -1269,6 +1327,7 @@ export class ChaosEngine {
 
   public setQuality(q: GraphicsQuality) {
     this.quality = q;
+    this.lightingRefs?.applyQuality(q, this.isSoftwareGl);
     if (this.isSoftwareGl) return;
     if (q === 'low') {
       this.renderer.setPixelRatio(1);
@@ -1280,6 +1339,10 @@ export class ChaosEngine {
       this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
       this.renderer.shadowMap.enabled = true;
     }
+  }
+
+  public setTimeOfDay(mode: TimeOfDayMode) {
+    this.lightingRefs?.setTimeOfDay(mode);
   }
 
   public setSensitivity(sens: number) {
@@ -1294,8 +1357,13 @@ export class ChaosEngine {
   public addLookDelta(dx: number, dy: number) {
     const scale = 0.0042 * this.sensitivity;
     if (this.localRideSeat) {
-      this.rideLookOffsetYaw = THREE.MathUtils.clamp(this.rideLookOffsetYaw - dx * scale, -1.35, 1.35);
-      this.rideLookOffsetPitch = THREE.MathUtils.clamp(this.rideLookOffsetPitch - dy * scale, -0.95, 0.95);
+      if (this.localRideSeat.ride === 'ferris') {
+        this.rideLookOffsetYaw -= dx * scale;
+        this.rideLookOffsetPitch = THREE.MathUtils.clamp(this.rideLookOffsetPitch - dy * scale, -1.22, 1.25);
+      } else {
+        this.rideLookOffsetYaw = THREE.MathUtils.clamp(this.rideLookOffsetYaw - dx * scale, -1.35, 1.35);
+        this.rideLookOffsetPitch = THREE.MathUtils.clamp(this.rideLookOffsetPitch - dy * scale, -0.95, 0.95);
+      }
       return;
     }
     if (this.localKartId) {
@@ -1725,6 +1793,35 @@ export class ChaosEngine {
     this.showTrickBanner(this.rideThirdPerson ? '3rd Person View' : '1st Person View');
   }
 
+  public toggleFerrisPosture() {
+    if (this.localRideSeat?.ride !== 'ferris') return;
+    const occ = this.ridesState.ferris.occupants[this.localPlayerId];
+    if (!occ) return;
+    occ.posture = occ.posture === 'sit' ? 'stand' : 'sit';
+    sound.playSit();
+    this.showTrickBanner(occ.posture === 'sit' ? 'Seated in Cabin' : 'Standing at Panoramic Rail');
+    if (this.mode === 'multiplayer') {
+      this.callbacks.onRidesInteractEmit?.({ kind: 'ferris_posture' });
+    }
+  }
+
+  public requestFerrisNextCabin() {
+    if (this.localRideSeat || this.localKartId) return;
+    const f = this.ridesState.ferris;
+    if (f.phase !== 'boarding') return;
+    sound.playFerrisChime('lock');
+    if (this.mode === 'multiplayer') {
+      this.callbacks.onRidesInteractEmit?.({ kind: 'ferris_next_cabin' });
+    } else {
+      const nextIdx = (f.dockedCabinIndex + FERRIS_CABIN_COUNT - 1) % FERRIS_CABIN_COUNT;
+      f.targetTheta = getNextDockThetaForCabin(f.theta, nextIdx, 0.02);
+      f.phase = 'decelerating';
+      f.phaseTimer = 0;
+      f.doorOpen = 0;
+      this.showTrickBanner(`Advancing to Cabin #${nextIdx + 1}`);
+    }
+  }
+
   public launchCurrentRide() {
     if (!this.localRideSeat) return;
     if (this.localRideSeat.ride === 'coaster' && this.ridesState.coaster.phase === 'boarding') {
@@ -1757,12 +1854,39 @@ export class ChaosEngine {
         r.vz = start.tangent.z * 6.5;
         this.handleRidesSfx({ kind: 'rapids_launch' });
       }
+    } else if (this.localRideSeat.ride === 'ferris' && this.ridesState.ferris.phase === 'boarding') {
+      if (this.mode === 'multiplayer') {
+        this.callbacks.onRidesInteractEmit?.({ kind: 'ferris_launch' });
+      } else {
+        const f = this.ridesState.ferris;
+        f.phase = 'accelerating';
+        f.phaseTimer = 0.85;
+        this.handleRidesSfx({ kind: 'ferris_lock' });
+      }
     }
   }
 
   public handleRidesSfx(data: { kind: string; ride?: string; playerId?: string }) {
     if (data.kind === 'latch') {
       sound.playRideLatch();
+    } else if (data.kind === 'ferris_open') {
+      sound.playFerrisChime('open');
+      if (this.localRideSeat?.ride === 'ferris') {
+        this.showTrickBanner('Station Reached — Doors Unlocked');
+      }
+    } else if (data.kind === 'ferris_board') {
+      sound.playFerrisChime('board');
+    } else if (data.kind === 'ferris_exit') {
+      sound.playSit();
+    } else if (data.kind === 'ferris_lock') {
+      sound.playFerrisChime('lock');
+      if (this.localRideSeat?.ride === 'ferris') {
+        this.showTrickBanner('Cabin Doors Locked — Enjoy the Skyline!');
+      }
+    } else if (data.kind === 'ferris_depart') {
+      sound.playFerrisChime('depart');
+    } else if (data.kind === 'ferris_arrive') {
+      sound.playFerrisChime('arrive');
     } else if (data.kind === 'coaster_launch') {
       sound.playRideLatch();
       if (this.localRideSeat?.ride === 'coaster') {
@@ -1931,7 +2055,7 @@ export class ChaosEngine {
           prompt: 'Hold Tight! Press V to Switch Camera',
           actionLabel: null,
         };
-      } else {
+      } else if (this.localRideSeat.ride === 'rapids') {
         const ph = this.ridesState.rapids.raft.phase;
         if (ph === 'boarding') {
           return {
@@ -1951,6 +2075,29 @@ export class ChaosEngine {
           kind: 'occupied',
           prompt: 'Riding Rapids! Press V to Switch Camera',
           actionLabel: null,
+        };
+      } else if (this.localRideSeat.ride === 'ferris') {
+        const f = this.ridesState.ferris;
+        const occ = f.occupants[this.localPlayerId];
+        const cabinNum = (occ?.cabinIndex ?? this.localRideSeat.cabinIndex ?? 0) + 1;
+        if (f.phase === 'boarding' && f.doorOpen >= 0.45 && occ && occ.cabinIndex === f.dockedCabinIndex) {
+          return {
+            kind: 'ferris_exit',
+            prompt: `Cabin #${cabinNum} Docked · Press E Exit · C Sit/Stand · V View`,
+            actionLabel: 'Exit Cabin',
+          };
+        }
+        if (occ?.exitRequested) {
+          return {
+            kind: 'ferris_exit',
+            prompt: 'Stop Requested at Station · E Cancel · C Sit/Stand · V View',
+            actionLabel: 'Cancel Stop',
+          };
+        }
+        return {
+          kind: 'ferris_exit',
+          prompt: `Cabin #${cabinNum} · E Stop at Station · C Sit/Stand · V View`,
+          actionLabel: 'Stop & Exit',
         };
       }
     }
@@ -2077,6 +2224,42 @@ export class ChaosEngine {
         kind: 'rapids_board',
         prompt: `Press E to Board Water Rapids Raft (${openSeats}/${RAPIDS_SEAT_COUNT} seats free)`,
         actionLabel: 'Board Raft',
+      };
+    }
+
+    // Giant Ferris Wheel Boarding Platform (North Plaza)
+    if (
+      Math.hypot(this.playerPos.x - FERRIS_PLATFORM.x, this.playerPos.z - -71.5) < 7.6 &&
+      Math.abs(this.playerPos.y - FERRIS_PLATFORM.y) < 2.6
+    ) {
+      const f = this.ridesState.ferris;
+      const occCount = getCabinOccupancy(f, f.dockedCabinIndex).length;
+      const freeSlot = findFreeSlotInCabin(f, f.dockedCabinIndex);
+      if (f.phase === 'boarding' && f.doorOpen >= 0.45) {
+        if (freeSlot >= 0) {
+          return {
+            kind: 'ferris_board',
+            prompt: `Cabin #${f.dockedCabinIndex + 1} (${occCount}/${FERRIS_MAX_PER_CABIN}) · E Board · R Next Cabin`,
+            actionLabel: 'Board Cabin',
+          };
+        }
+        return {
+          kind: 'ferris_next_cabin',
+          prompt: `Cabin #${f.dockedCabinIndex + 1} Full (${FERRIS_MAX_PER_CABIN}/${FERRIS_MAX_PER_CABIN}) · Press E or R for Next Cabin`,
+          actionLabel: 'Next Cabin',
+        };
+      }
+      if (f.phase === 'decelerating') {
+        return {
+          kind: 'occupied',
+          prompt: `Docking Cabin #${f.dockedCabinIndex + 1} — Please Wait`,
+          actionLabel: null,
+        };
+      }
+      return {
+        kind: 'ferris_dock',
+        prompt: 'Chaos Sky Wheel Rotating — Press E to Dock Next Cabin',
+        actionLabel: 'Dock Cabin',
       };
     }
 
@@ -2539,6 +2722,100 @@ export class ChaosEngine {
       return;
     }
 
+    if (ctx.kind === 'ferris_dock') {
+      const f = this.ridesState.ferris;
+      if (this.mode === 'multiplayer') {
+        this.callbacks.onRidesInteractEmit?.({ kind: 'ferris_dock' });
+        this.showTrickBanner('Docking Next Cabin...');
+      } else if (f.phase === 'cruising' || f.phase === 'accelerating') {
+        const bottom = getBottomFerrisCabin(f.theta);
+        let chosenCabin = bottom.cabinIndex;
+        for (let step = 0; step < FERRIS_CABIN_COUNT; step++) {
+          const cand = (bottom.cabinIndex - step + FERRIS_CABIN_COUNT) % FERRIS_CABIN_COUNT;
+          if (findFreeSlotInCabin(f, cand) >= 0) {
+            chosenCabin = cand;
+            break;
+          }
+        }
+        f.targetTheta = getNextDockThetaForCabin(f.theta, chosenCabin, 0.04);
+        f.phase = 'decelerating';
+        f.phaseTimer = 0;
+        sound.playFerrisChime('lock');
+        this.showTrickBanner(`Docking Cabin #${chosenCabin + 1}...`);
+      }
+      return;
+    }
+
+    if (ctx.kind === 'ferris_next_cabin') {
+      this.requestFerrisNextCabin();
+      return;
+    }
+
+    if (ctx.kind === 'ferris_board') {
+      if (this.localSkateboardId) this.dismountSkateboard();
+      const f = this.ridesState.ferris;
+      if (f.phase !== 'boarding' || f.doorOpen < 0.45) return;
+      const freeSlot = findFreeSlotInCabin(f, f.dockedCabinIndex);
+      if (freeSlot < 0) return;
+
+      const cabinIdx = f.dockedCabinIndex;
+      f.occupants[this.localPlayerId] = {
+        playerId: this.localPlayerId,
+        cabinIndex: cabinIdx,
+        slotIndex: freeSlot,
+        posture: 'sit',
+        exitRequested: false,
+        boardedTheta: f.theta,
+      };
+      f.boardingsTotal += 1;
+      f.phaseTimer = Math.max(f.phaseTimer, 6.5);
+      this.localRideSeat = { ride: 'ferris', seatIndex: freeSlot, cabinIndex: cabinIdx };
+      this.rideThirdPerson = false;
+      this.rideLookOffsetYaw = 0;
+      this.rideLookOffsetPitch = 0;
+
+      const tf = getFerrisSlotTransform(cabinIdx, freeSlot, 'sit', this.ferrisThetaInterp, this.ferrisSwayInterp);
+      this.playerPos.set(tf.pos.x, tf.pos.y, tf.pos.z);
+      this.playerVel.set(0, 0, 0);
+      sound.playFerrisChime('board');
+      this.showTrickBanner(`Boarded Cabin #${cabinIdx + 1} · Enjoy the Skyline!`);
+      if (this.mode === 'multiplayer') {
+        this.callbacks.onRidesInteractEmit?.({ kind: 'ferris_board' });
+      }
+      return;
+    }
+
+    if (ctx.kind === 'ferris_exit') {
+      const f = this.ridesState.ferris;
+      const occ = f.occupants[this.localPlayerId];
+      if (occ && f.phase === 'boarding' && f.doorOpen >= 0.45 && occ.cabinIndex === f.dockedCabinIndex) {
+        delete f.occupants[this.localPlayerId];
+        this.localRideSeat = null;
+        this.rideThirdPerson = false;
+        this.rideLookOffsetYaw = 0;
+        this.rideLookOffsetPitch = 0;
+        if (this.localThirdPersonAvatar) this.localThirdPersonAvatar.root.visible = false;
+        this.playerPos.set(FERRIS_PLATFORM.exitX, FERRIS_PLATFORM.exitY, FERRIS_PLATFORM.exitZ);
+        this.playerVel.set(0, 0, 0);
+        this.grounded = true;
+        sound.playSit();
+        this.showTrickBanner('Exited Sky Wheel Safely');
+        if (this.mode === 'multiplayer') {
+          this.callbacks.onRidesInteractEmit?.({ kind: 'ferris_exit' });
+        }
+      } else if (occ) {
+        occ.exitRequested = !occ.exitRequested;
+        sound.playFerrisChime('lock');
+        this.showTrickBanner(
+          occ.exitRequested ? 'Stop Requested — Docking at Station' : 'Stop Request Cancelled'
+        );
+        if (this.mode === 'multiplayer') {
+          this.callbacks.onRidesInteractEmit?.({ kind: 'ferris_exit' });
+        }
+      }
+      return;
+    }
+
     if (ctx.kind === 'skate_dismount') {
       this.dismountSkateboard();
       return;
@@ -2812,8 +3089,13 @@ export class ChaosEngine {
     if (this.pointerLocked) {
       const scale = 0.0022 * this.sensitivity;
       if (this.localRideSeat) {
-        this.rideLookOffsetYaw = THREE.MathUtils.clamp(this.rideLookOffsetYaw - e.movementX * scale, -1.35, 1.35);
-        this.rideLookOffsetPitch = THREE.MathUtils.clamp(this.rideLookOffsetPitch - e.movementY * scale, -0.95, 0.95);
+        if (this.localRideSeat.ride === 'ferris') {
+          this.rideLookOffsetYaw -= e.movementX * scale;
+          this.rideLookOffsetPitch = THREE.MathUtils.clamp(this.rideLookOffsetPitch - e.movementY * scale, -1.22, 1.25);
+        } else {
+          this.rideLookOffsetYaw = THREE.MathUtils.clamp(this.rideLookOffsetYaw - e.movementX * scale, -1.35, 1.35);
+          this.rideLookOffsetPitch = THREE.MathUtils.clamp(this.rideLookOffsetPitch - e.movementY * scale, -0.95, 0.95);
+        }
         return;
       }
       if (this.localKartId) {
@@ -2846,6 +3128,10 @@ export class ChaosEngine {
       this.triggerInteractDoor();
     } else if (e.code === 'KeyV') {
       this.toggleRideCamera();
+    } else if (e.code === 'KeyC') {
+      if (this.localRideSeat?.ride === 'ferris') {
+        this.toggleFerrisPosture();
+      }
     } else if (e.code === 'KeyF') {
       if (this.localRideSeat) {
         this.launchCurrentRide();
@@ -2855,7 +3141,17 @@ export class ChaosEngine {
         this.useHeldItem();
       }
     } else if (e.code === 'KeyR') {
-      this.triggerReload();
+      if (
+        !this.localRideSeat &&
+        !this.localKartId &&
+        this.ridesState.ferris.phase === 'boarding' &&
+        Math.hypot(this.playerPos.x - FERRIS_PLATFORM.x, this.playerPos.z - -71.5) < 7.6 &&
+        Math.abs(this.playerPos.y - FERRIS_PLATFORM.y) < 2.6
+      ) {
+        this.requestFerrisNextCabin();
+      } else {
+        this.triggerReload();
+      }
     } else if (e.code === 'Digit1') {
       this.switchWeapon(WEAPON_ORDER[0]);
     } else if (e.code === 'Digit2') {
@@ -3191,7 +3487,7 @@ export class ChaosEngine {
       }
     }
 
-    // 0b. Seated on Mega Roller Coaster, Free Fall Tower, or Extreme Water Rapids (locked cleanly to seat)
+    // 0b. Seated on Mega Roller Coaster, Free Fall Tower, Extreme Water Rapids, or Giant Ferris Wheel
     if (this.localRideSeat) {
       if (this.localRideSeat.ride === 'coaster') {
         const tf = getCoasterSeatTransform(this.localRideSeat.seatIndex, this.coasterSInterp);
@@ -3201,8 +3497,16 @@ export class ChaosEngine {
         const tf = getTowerSeatTransform(this.localRideSeat.seatIndex, this.towerHeightInterp);
         this.playerPos.set(tf.pos.x, tf.pos.y, tf.pos.z);
         this.yaw = tf.yaw + this.rideLookOffsetYaw;
-      } else {
+      } else if (this.localRideSeat.ride === 'rapids') {
         const tf = getRapidsSeatTransform(this.localRideSeat.seatIndex, this.rapidsInterp);
+        this.playerPos.set(tf.pos.x, tf.pos.y, tf.pos.z);
+        this.yaw = tf.yaw + this.rideLookOffsetYaw;
+      } else if (this.localRideSeat.ride === 'ferris') {
+        const occ = this.ridesState.ferris.occupants[this.localPlayerId];
+        const cabinIdx = occ?.cabinIndex ?? this.localRideSeat.cabinIndex ?? 0;
+        const slotIdx = occ?.slotIndex ?? this.localRideSeat.seatIndex;
+        const posture = occ?.posture ?? 'sit';
+        const tf = getFerrisSlotTransform(cabinIdx, slotIdx, posture, this.ferrisThetaInterp, this.ferrisSwayInterp);
         this.playerPos.set(tf.pos.x, tf.pos.y, tf.pos.z);
         this.yaw = tf.yaw + this.rideLookOffsetYaw;
       }
@@ -3417,6 +3721,27 @@ export class ChaosEngine {
         this.jumpBufferTimer = 0;
         sound.playJump();
       }
+    }
+
+    // Explore/Practice pedestrian berth assist: walking onto the Ferris berth auto-docks the next cabin
+    if (
+      this.mode !== 'multiplayer' &&
+      !this.localRideSeat &&
+      !this.localKartId &&
+      this.ridesState.ferris.phase === 'cruising' &&
+      Math.abs(this.playerPos.x) < 3.4 &&
+      this.playerPos.z <= -71.6 &&
+      this.playerPos.z >= -74.6 &&
+      this.playerPos.y > 1.1 &&
+      performance.now() > this.ferrisAutoDockCooldown
+    ) {
+      this.ferrisAutoDockCooldown = performance.now() + 9000;
+      const f = this.ridesState.ferris;
+      const bottom = getBottomFerrisCabin(f.theta);
+      f.targetTheta = getNextDockThetaForCabin(f.theta, bottom.cabinIndex, 0.04);
+      f.phase = 'decelerating';
+      f.phaseTimer = 0;
+      this.showTrickBanner(`Docking Cabin #${bottom.cabinIndex + 1}...`);
     }
 
     const doorClosedMask = this.buildDoorClosedMask();
@@ -3807,13 +4132,21 @@ export class ChaosEngine {
         if (ev.rapidsWaterfall) this.handleRidesSfx({ kind: 'rapids_waterfall' });
         if (ev.rapidsBumped) this.handleRidesSfx({ kind: 'rapids_bump' });
         if (ev.rapidsFinished) this.handleRidesSfx({ kind: 'rapids_finish' });
+        if (ev.ferrisDoorOpened) this.handleRidesSfx({ kind: 'ferris_open' });
+        if (ev.ferrisDoorLocked) this.handleRidesSfx({ kind: 'ferris_lock' });
+        if (ev.ferrisDeparted) this.handleRidesSfx({ kind: 'ferris_depart' });
+        if (ev.ferrisArrived) this.handleRidesSfx({ kind: 'ferris_arrive' });
       }
 
-      // Smooth wrap-around interpolation + dead-reckoning for coaster S, tower height, and rapids raft
+      // Smooth wrap-around interpolation + dead-reckoning for coaster S, tower height, rapids raft, and ferris wheel
       const rState = this.ridesState.rapids.raft;
+      const fState = this.ridesState.ferris;
       if (this.mode !== 'multiplayer') {
         this.coasterSInterp = this.ridesState.coaster.s;
         this.towerHeightInterp = this.ridesState.tower.height;
+        this.ferrisThetaInterp = fState.theta;
+        this.ferrisSwayInterp = fState.cabinSway;
+        this.ferrisDoorInterp = fState.doorOpen;
         this.rapidsInterp.x = rState.x;
         this.rapidsInterp.y = rState.y;
         this.rapidsInterp.z = rState.z;
@@ -3888,6 +4221,20 @@ export class ChaosEngine {
         this.rapidsInterp.inWhirlpool = rState.inWhirlpool;
         this.rapidsInterp.splashIntensity = rState.splashIntensity;
         this.rapidsInterp.bumpIntensity = rState.bumpIntensity;
+
+        // Smooth dead-reckoning + error correction for Giant Ferris Wheel rotation
+        if (fState.phase !== 'boarding') {
+          this.ferrisThetaInterp += fState.omega * dt;
+        }
+        const thetaDiff = fState.theta - this.ferrisThetaInterp;
+        if (Math.abs(thetaDiff) > 1.8) {
+          this.ferrisThetaInterp = fState.theta;
+        } else {
+          const fBlend = fState.phase === 'boarding' ? 14 : 9;
+          this.ferrisThetaInterp += thetaDiff * Math.min(1, dt * fBlend);
+        }
+        this.ferrisSwayInterp = THREE.MathUtils.damp(this.ferrisSwayInterp, fState.cabinSway, 10, dt);
+        this.ferrisDoorInterp = THREE.MathUtils.damp(this.ferrisDoorInterp, fState.doorOpen, 12, dt);
       }
 
       // Wind intensity & ride audio loop while riding
@@ -3995,6 +4342,24 @@ export class ChaosEngine {
           this.localRideSeat?.ride === 'rapids'
         );
       }
+      if (this.ferrisVisuals) {
+        this.ferrisVisuals.update(
+          fState,
+          this.elapsedTime,
+          this.ferrisThetaInterp,
+          this.ferrisSwayInterp,
+          this.ferrisDoorInterp,
+          this.quality === 'low'
+        );
+      }
+      const insideFerris = this.localRideSeat?.ride === 'ferris';
+      const distToFerrisHub = Math.hypot(this.playerPos.x - FERRIS_HUB.x, this.playerPos.z - FERRIS_HUB.z);
+      sound.updateFerrisAudio(
+        insideFerris || distToFerrisHub < 55,
+        Math.abs(fState.omega) / FERRIS_HUB.cruiseOmega,
+        insideFerris ? THREE.MathUtils.clamp((this.playerPos.y - 2) / 52, 0, 1) : 0,
+        insideFerris
+      );
     }
 
     const now = performance.now();
@@ -4246,6 +4611,10 @@ export class ChaosEngine {
             }
           }
         }
+        const ferrisOcc =
+          coasterSeatIdx < 0 && towerSeatIdx < 0 && rapidsSeatIdx < 0
+            ? this.ridesState.ferris?.occupants?.[id]
+            : undefined;
 
         if (coasterSeatIdx >= 0) {
           const tf = getCoasterSeatTransform(coasterSeatIdx, this.coasterSInterp);
@@ -4280,6 +4649,22 @@ export class ChaosEngine {
           r.visual.rightLeg.rotation.x = -1.18;
           r.visual.leftArm.rotation.x = rushing ? -2.1 + sway : -0.45;
           r.visual.rightArm.rotation.x = rushing ? -2.1 - sway : -0.45;
+        } else if (ferrisOcc) {
+          const tf = getFerrisSlotTransform(
+            ferrisOcc.cabinIndex,
+            ferrisOcc.slotIndex,
+            ferrisOcc.posture,
+            this.ferrisThetaInterp,
+            this.ferrisSwayInterp
+          );
+          r.currentPos.set(tf.pos.x, tf.pos.y, tf.pos.z);
+          r.visual.root.position.copy(r.currentPos);
+          r.visual.root.rotation.set(0, tf.yaw, 0);
+          const sitLeg = ferrisOcc.posture === 'sit' ? -1.22 : 0;
+          r.visual.leftLeg.rotation.x = sitLeg;
+          r.visual.rightLeg.rotation.x = sitLeg;
+          r.visual.leftArm.rotation.x = ferrisOcc.posture === 'sit' ? -0.28 : -0.15;
+          r.visual.rightArm.rotation.x = ferrisOcc.posture === 'sit' ? -0.28 : -0.15;
         } else {
           r.visual.root.rotation.set(0, r.currentYaw, 0);
           const alpha = 1 - Math.exp(-15 * dt);
@@ -4509,7 +4894,7 @@ export class ChaosEngine {
               this.camera.fov = THREE.MathUtils.damp(this.camera.fov, dropFov, 7, dt);
               this.camera.updateProjectionMatrix();
             }
-          } else {
+          } else if (this.localRideSeat.ride === 'rapids') {
             // Extreme Water Rapids Camera (1st-person raft seat POV or 3rd-person chase cam)
             const tf = getRapidsSeatTransform(this.localRideSeat.seatIndex, this.rapidsInterp);
             const spd = this.rapidsInterp.speed;
@@ -4557,6 +4942,48 @@ export class ChaosEngine {
                 : 75;
             if (Math.abs(this.camera.fov - rapidsFov) > 0.1) {
               this.camera.fov = THREE.MathUtils.damp(this.camera.fov, Math.min(92, rapidsFov), 6, dt);
+              this.camera.updateProjectionMatrix();
+            }
+          } else if (this.localRideSeat.ride === 'ferris') {
+            const occ = this.ridesState.ferris.occupants[this.localPlayerId];
+            const cabinIdx = occ?.cabinIndex ?? this.localRideSeat.cabinIndex ?? 0;
+            const slotIdx = occ?.slotIndex ?? this.localRideSeat.seatIndex;
+            const posture = occ?.posture ?? 'sit';
+            const tf = getFerrisSlotTransform(cabinIdx, slotIdx, posture, this.ferrisThetaInterp, this.ferrisSwayInterp);
+
+            if (this.rideThirdPerson) {
+              const orbitYaw = tf.yaw + this.rideLookOffsetYaw;
+              const camX = tf.cabinCenterX + Math.sin(orbitYaw) * 6.8;
+              let camZ = tf.cabinCenterZ + Math.cos(orbitYaw) * 6.8;
+              if (Math.abs(camZ - FERRIS_HUB.z) < 2.8) {
+                camZ = FERRIS_HUB.z + (camZ >= FERRIS_HUB.z ? 2.8 : -2.8);
+              }
+              const camY = Math.max(2.0, tf.cabinFloorY + 1.35 + this.rideLookOffsetPitch * 3.8);
+              this.camera.position.set(camX + shakeX, camY + shakeY, camZ);
+              this.camera.lookAt(tf.cabinCenterX, tf.cabinFloorY + 1.15, tf.cabinCenterZ);
+            } else {
+              const cx = THREE.MathUtils.clamp(tf.eyePos.x + shakeX, tf.cabinCenterX - 0.72, tf.cabinCenterX + 0.72);
+              const cy = THREE.MathUtils.clamp(tf.eyePos.y + shakeY, tf.cabinFloorY + 0.36, tf.cabinFloorY + 1.96);
+              const cz = THREE.MathUtils.clamp(tf.eyePos.z, tf.cabinCenterZ - 0.56, tf.cabinCenterZ + 0.56);
+              this.camera.position.set(cx, cy, cz);
+              this.camera.rotation.set(this.rideLookOffsetPitch, tf.yaw + this.rideLookOffsetYaw, 0, 'YXZ');
+            }
+
+            if (this.localThirdPersonAvatar) {
+              this.localThirdPersonAvatar.root.visible = this.rideThirdPerson;
+              if (this.rideThirdPerson) {
+                this.localThirdPersonAvatar.root.position.set(tf.pos.x, tf.pos.y, tf.pos.z);
+                this.localThirdPersonAvatar.root.rotation.set(0, tf.yaw, 0);
+                const sitLeg = posture === 'sit' ? -1.22 : 0;
+                this.localThirdPersonAvatar.leftLeg.rotation.x = sitLeg;
+                this.localThirdPersonAvatar.rightLeg.rotation.x = sitLeg;
+                this.localThirdPersonAvatar.leftArm.rotation.x = posture === 'sit' ? -0.28 : -0.15;
+                this.localThirdPersonAvatar.rightArm.rotation.x = posture === 'sit' ? -0.28 : -0.15;
+              }
+            }
+
+            if (Math.abs(this.camera.fov - 75) > 0.1) {
+              this.camera.fov = THREE.MathUtils.damp(this.camera.fov, 75, 6, dt);
               this.camera.updateProjectionMatrix();
             }
           }
@@ -4622,6 +5049,13 @@ export class ChaosEngine {
         let rideSeatsOpen = 0;
         let rideCountdown = 0;
         let rideCanExit = false;
+        let isFerrisRide = false;
+        let ferrisCabinNumber = 1;
+        let ferrisCabinRiders = 0;
+        let ferrisPosture: FerrisPosture = 'sit';
+        let ferrisDoorOpen = false;
+        let ferrisExitRequested = false;
+        let ferrisAltitudeMeters = 0;
         if (this.localRideSeat?.ride === 'coaster') {
           const c = this.ridesState.coaster;
           rideName = 'Mega Roller Coaster';
@@ -4643,6 +5077,22 @@ export class ChaosEngine {
           rideSeatsOpen = RAPIDS_SEAT_COUNT - Object.keys(r.seats).length;
           rideCountdown = r.phase === 'boarding' ? r.boardingRemaining : r.exitingRemaining;
           rideCanExit = r.phase === 'boarding' || r.phase === 'exiting';
+        } else if (this.localRideSeat?.ride === 'ferris') {
+          const f = this.ridesState.ferris;
+          const occ = f.occupants[this.localPlayerId];
+          const cabinIdx = occ?.cabinIndex ?? this.localRideSeat.cabinIndex ?? 0;
+          isFerrisRide = true;
+          rideName = 'Chaos Sky Wheel';
+          ridePhase = f.phase;
+          ferrisCabinNumber = cabinIdx + 1;
+          ferrisCabinRiders = getCabinOccupancy(f, cabinIdx).length;
+          rideSeatsOpen = FERRIS_MAX_PER_CABIN - ferrisCabinRiders;
+          rideCountdown = f.phase === 'boarding' ? f.phaseTimer : 0;
+          ferrisPosture = occ?.posture ?? 'sit';
+          ferrisDoorOpen = f.phase === 'boarding' && f.doorOpen >= 0.45;
+          ferrisExitRequested = Boolean(occ?.exitRequested);
+          ferrisAltitudeMeters = Math.max(0, this.playerPos.y);
+          rideCanExit = true;
         }
 
         const activeKart = this.localKartId
@@ -4693,6 +5143,13 @@ export class ChaosEngine {
           rideCountdown,
           rideThirdPerson: this.rideThirdPerson,
           rideCanExit,
+          isFerrisRide,
+          ferrisCabinNumber,
+          ferrisCabinRiders,
+          ferrisPosture,
+          ferrisDoorOpen,
+          ferrisExitRequested,
+          ferrisAltitudeMeters,
           inKart: Boolean(activeKart),
           kartId: activeKart?.id ?? null,
           kartColorId: activeKart?.colorId ?? null,
@@ -4776,6 +5233,7 @@ export class ChaosEngine {
     this.disposed = true;
     sound.updateKartEngine(false, 0, false, false);
     sound.updateRapidsAudio(false, 0, false, false);
+    sound.updateFerrisAudio(false, 0, 0, false);
     this.rapidsVisuals?.dispose();
     cancelAnimationFrame(this.frameId);
     clearTimeout(this.frameId);

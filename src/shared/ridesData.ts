@@ -4,6 +4,11 @@ import {
   stepRapidsSimulation,
   type RapidsStateSnapshot,
 } from './rapidsData.ts';
+import {
+  createInitialFerrisState,
+  stepFerrisSimulation,
+  type FerrisStateSnapshot,
+} from './ferrisData.ts';
 
 export interface Vec3 {
   x: number;
@@ -51,6 +56,7 @@ export interface RidesStateSnapshot {
   coaster: CoasterStateSnapshot;
   tower: TowerStateSnapshot;
   rapids: RapidsStateSnapshot;
+  ferris: FerrisStateSnapshot;
 }
 
 export const COASTER_SEAT_COUNT = 8; // 4 cars x 2 seats per car
@@ -728,6 +734,7 @@ export function createInitialRidesState(): RidesStateSnapshot {
       seats: {},
     },
     rapids: createInitialRapidsState(),
+    ferris: createInitialFerrisState(),
   };
 }
 
@@ -746,6 +753,10 @@ export interface RidesSimEvents {
   rapidsWaterfall?: boolean;
   rapidsBumped?: boolean;
   rapidsFinished?: boolean;
+  ferrisDoorOpened?: boolean;
+  ferrisDoorLocked?: boolean;
+  ferrisDeparted?: boolean;
+  ferrisArrived?: boolean;
 }
 
 export function stepRidesSimulation(
@@ -922,6 +933,15 @@ export function stepRidesSimulation(
     if (rEv.waterfall) events.rapidsWaterfall = true;
     if (rEv.bumped) events.rapidsBumped = true;
     if (rEv.finished) events.rapidsFinished = true;
+  }
+
+  // === 4. GIANT FERRIS WHEEL SIMULATION ===
+  if (state.ferris) {
+    const fEv = stepFerrisSimulation(state.ferris, dt, activePlayerIds);
+    if (fEv.doorOpened) events.ferrisDoorOpened = true;
+    if (fEv.doorLocked) events.ferrisDoorLocked = true;
+    if (fEv.departed) events.ferrisDeparted = true;
+    if (fEv.arrivedAtStation) events.ferrisArrived = true;
   }
 
   return events;

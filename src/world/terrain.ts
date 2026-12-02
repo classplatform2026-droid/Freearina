@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { HILLS, getTerrainHeightAt } from '../shared/chaosCityData';
 import { getCircuitTerrainBlend } from '../shared/kartTrackData';
 import { getRapidsTerrainBlend } from '../shared/rapidsData';
+import { getFerrisTerrainBlend } from '../shared/ferrisData';
 import { createWaterTexture } from '../game/textures';
 import { createWaterNormalTexture, createSidewalkTexture, createGrassTexture, createGrassBumpTexture } from './textures';
 import { BatchCollector, RenderCache } from './renderCache';
@@ -46,6 +47,7 @@ export function buildTerrain(scene: THREE.Scene, maxAniso: number, cache?: Rende
     const insideCity = Math.abs(x) <= 55 && Math.abs(z) <= 59;
     const circuitBlend = insideCity ? null : getCircuitTerrainBlend(x, z);
     const rapidsBlend = insideCity ? null : getRapidsTerrainBlend(x, z);
+    const ferrisBlend = insideCity ? null : getFerrisTerrainBlend(x, z);
 
     if (!insideCity) {
       const outEdge = Math.max(0, x - 430, -255 - x, Math.abs(z) - 310);
@@ -79,6 +81,14 @@ export function buildTerrain(scene: THREE.Scene, maxAniso: number, cache?: Rende
           // Canyon embankments gently rise along sides of rapids while dipping cleanly beneath channel
           const canyonRimY = Math.max(envY, rapidsBlend.safeClearY + 3.2);
           y = THREE.MathUtils.lerp(rapidsBlend.safeClearY, canyonRimY, smoothT);
+        }
+      } else if (ferrisBlend && ferrisBlend.nearFerris) {
+        if (ferrisBlend.dist <= 1.0) {
+          y = ferrisBlend.safeClearY;
+        } else {
+          const tRaw = Math.min(1, (ferrisBlend.dist - 1.0) / 21.0);
+          const smoothT = tRaw * tRaw * (3 - 2 * tRaw);
+          y = THREE.MathUtils.lerp(ferrisBlend.safeClearY, envY, smoothT);
         }
       } else {
         y = envY;
@@ -315,7 +325,10 @@ export function buildTerrain(scene: THREE.Scene, maxAniso: number, cache?: Rende
 
   const postPositions: Array<{ x: number; z: number; rotY: number }> = [];
   for (let t = -56; t <= 56; t += 4) {
-    postPositions.push({ x: t, z: -58.6, rotY: 0 });
+    // Leave 10m open North Sky Wheel Gate (x = -4.5..4.5)
+    if (Math.abs(t) > 4.5) {
+      postPositions.push({ x: t, z: -58.6, rotY: 0 });
+    }
     postPositions.push({ x: t, z: 58.6, rotY: 0 });
     // Leave 10m open gateways at East Kart Gate & West Water Rapids Gate (z = -4.5..4.5)
     if (Math.abs(t) > 4.5) {

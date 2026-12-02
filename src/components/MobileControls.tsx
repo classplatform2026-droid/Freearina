@@ -57,6 +57,10 @@ interface MobileControlsProps {
   kartBoosting: boolean;
   onKartInput: (patch: Partial<{ steer: number; throttle: number; brake: number; handbrake: boolean; boost: boolean }>) => void;
   onExitKart: () => void;
+  isFerrisRide?: boolean;
+  ferrisPosture?: 'sit' | 'stand';
+  onFerrisSitStand?: () => void;
+  onFerrisNextCabin?: () => void;
 }
 
 function clampOffset(x: number, y: number): { x: number; y: number } {
@@ -103,6 +107,10 @@ export const MobileControls: React.FC<MobileControlsProps> = ({
   kartBoosting,
   onKartInput,
   onExitKart,
+  isFerrisRide = false,
+  ferrisPosture = 'sit',
+  onFerrisSitStand,
+  onFerrisNextCabin,
 }) => {
   const [knob, setKnob] = useState({ x: 0, y: 0, active: false });
   const [sprintOn, setSprintOn] = useState(false);
@@ -291,6 +299,35 @@ export const MobileControls: React.FC<MobileControlsProps> = ({
         >
           <Sparkles className="w-3.5 h-3.5" />
           <span>Use</span>
+        </button>
+      )}
+
+      {!isRiding && interactActionLabel === 'Board Cabin' && onFerrisNextCabin && (
+        <button
+          type="button"
+          onPointerDown={(e) => {
+            if (customizing) return;
+            e.stopPropagation();
+            onFerrisNextCabin();
+          }}
+          className="h-10 min-w-[44px] px-3 rounded-full bg-sky-400 border border-white/40 text-slate-950 font-bold text-[11px] flex items-center gap-1 shadow-md active:scale-95"
+        >
+          <Repeat className="w-3.5 h-3.5" />
+          <span>Next</span>
+        </button>
+      )}
+
+      {isRiding && isFerrisRide && onFerrisSitStand && (
+        <button
+          type="button"
+          onPointerDown={(e) => {
+            if (customizing) return;
+            e.stopPropagation();
+            onFerrisSitStand();
+          }}
+          className="h-10 min-w-[44px] px-3 rounded-full bg-violet-400 border border-white/40 text-slate-950 font-bold text-[11px] flex items-center gap-1 shadow-md active:scale-95"
+        >
+          <span>{ferrisPosture === 'sit' ? 'Stand' : 'Sit'}</span>
         </button>
       )}
 

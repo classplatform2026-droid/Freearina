@@ -20,6 +20,12 @@ class SoundManager {
   private rapidsFilter: BiquadFilterNode | null = null;
   private rapidsGain: GainNode | null = null;
 
+  private ferrisMotorOsc: OscillatorNode | null = null;
+  private ferrisMotorGain: GainNode | null = null;
+  private ferrisWindSource: AudioBufferSourceNode | null = null;
+  private ferrisWindFilter: BiquadFilterNode | null = null;
+  private ferrisWindGain: GainNode | null = null;
+
   private ensureContext(): AudioContext | null {
     if (typeof window === 'undefined') return null;
     if (!this.ctx) {
@@ -56,6 +62,9 @@ class SoundManager {
     if (m && this.ctx) {
       if (this.kartEngineGain) this.kartEngineGain.gain.setTargetAtTime(0, this.ctx.currentTime, 0.02);
       if (this.kartDriftGain) this.kartDriftGain.gain.setTargetAtTime(0, this.ctx.currentTime, 0.02);
+      if (this.rapidsGain) this.rapidsGain.gain.setTargetAtTime(0, this.ctx.currentTime, 0.02);
+      if (this.ferrisMotorGain) this.ferrisMotorGain.gain.setTargetAtTime(0, this.ctx.currentTime, 0.02);
+      if (this.ferrisWindGain) this.ferrisWindGain.gain.setTargetAtTime(0, this.ctx.currentTime, 0.02);
     }
   }
 
@@ -1176,6 +1185,151 @@ class SoundManager {
     gain.connect(this.sfxGain);
     osc.start(t);
     osc.stop(t + 0.15);
+  }
+
+  public updateFerrisAudio(activeOrNear: boolean, speedNorm: number, altitudeNorm: number, insideCabin: boolean) {
+    if (!activeOrNear || this.muted) {
+      if (this.ctx) {
+        const t = this.ctx.currentTime;
+        if (this.ferrisMotorGain) this.ferrisMotorGain.gain.setTargetAtTime(0, t, 0.08);
+        if (this.ferrisWindGain) this.ferrisWindGain.gain.setTargetAtTime(0, t, 0.08);
+      }
+      return;
+    }
+
+    const ctx = this.ctx;
+    if (!ctx || ctx.state !== 'running' || !this.sfxGain) return;
+
+    if (!this.ferrisMotorOsc || !this.ferrisMotorGain) {
+      const osc = ctx.createOscillator();
+      osc.type = 'triangle';
+      osc.frequency.value = 54;
+
+      const filter = ctx.createBiquadFilter();
+      filter.type = 'lowpass';
+      filter.frequency.value = 180;
+
+      const gain = ctx.createGain();
+      gain.gain.value = 0;
+
+      osc.connect(filter);
+      filter.connect(gain);
+      gain.connect(this.sfxGain);
+      osc.start();
+
+      this.ferrisMotorOsc = osc;
+      this.ferrisMotorGain = gain;
+    }
+
+    if (!this.ferrisWindSource || !this.ferrisWindFilter || !this.ferrisWindGain) {
+      const bufLen = Math.floor(ctx.sampleRate * 2.0);
+      const buf = ctx.createBuffer(1, bufLen, ctx.sampleRate);
+      const ch = buf.getChannelData(0);
+      let b0 = 0;
+      let b1 = 0;
+      for (let i = 0; i < bufLen; i++) {
+        const w = Math.random() * 2 - 1;
+        b0 = 0.992 * b0 + w * 0.08;
+        b1 = 0.94 * b1 + w * 0.18;
+        ch[i] = (b0 + b1) * 0.25;
+      }
+      const src = ctx.createBufferSource();
+      src.buffer = buf;
+      src.loop = true;
+
+      const filter = ctx.createBiquadFilter();
+      filter.type = 'bandpass';
+      filter.frequency.value = 340;
+      filter.Q.value = 0.7;
+
+      const gain = ctx.createGain();
+      gain.gain.value = 0;
+
+      src.connect(filter);
+      filter.connect(gain);
+      gain.connect(this.sfxGain);
+      src.start();
+
+      this.ferrisWindSource = src;
+      this.ferrisWindFilter = filter;
+      this.ferrisWindGain = gain;
+    }
+
+    const t = ctx.currentTime;
+    const spd = Math.max(0, Math.min(1.2, speedNorm));
+    const alt = Math.max(0, Math.min(1, altitudeNorm));
+
+    // Gentle low electric drive hum proportional to wheel angular speed
+    this.ferrisMotorOsc.frequency.setTargetAtTime(48 + spd * 24, t, 0.1);
+    const motorVol = spd > 0.02 ? Math.min(0.055, (0.015 + spd * 0.035) * (insideCabin ? 0.55 : 1)) : 0;
+    this.ferrisMotorGain.gain.setTargetAtTime(motorVol, t, 0.1);
+
+    // Subtle high-altitude ambient breeze when riding high above Chaos City
+    const windFreq = 260 + alt * 460;
+    const windVol = insideCabin ? Math.min(0.085, 0.008 + alt * 0.068) : 0;
+    this.ferrisWindFilter.frequency.setTargetAtTime(windFreq, t, 0.12);
+    this.ferrisWindGain.gain.setTargetAtTime(windVol, t, 0.12);
+  }
+
+  public playFerrisChime(kind: 'open' | 'lock' | 'board' | 'depart' | 'arrive') {
+    const ctx = this.ensureContext();
+    if (!ctx || !this.sfxGain || this.muted) return;
+    const t = ctx.currentTime;
+
+    if (kind === 'open' || kind === 'arrive') {
+      const notes = kind === 'arrive' ? [523.25, 659.25, 783.99] : [659.25, 880.0];
+      notes.forEach((freq, i) => {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(freq, t + i * 0.09);
+        gain.gain.setValueAtTime(0.16, t + i * 0.09);
+        gain.gain.exponentialRampToValueAtTime(0.001, t + i * 0.09 + 0.24);
+        osc.connect(gain);
+        gain.connect(this.sfxGain!);
+        osc.start(t + i * 0.09);
+        osc.stop(t + i * 0.09 + 0.26);
+      });
+    } else if (kind === 'lock') {
+      [260, 180].forEach((freq, i) => {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'triangle';
+        osc.frequency.setValueAtTime(freq, t + i * 0.06);
+        gain.gain.setValueAtTime(0.18, t + i * 0.06);
+        gain.gain.exponentialRampToValueAtTime(0.001, t + i * 0.06 + 0.09);
+        osc.connect(gain);
+        gain.connect(this.sfxGain!);
+        osc.start(t + i * 0.06);
+        osc.stop(t + i * 0.06 + 0.1);
+      });
+    } else if (kind === 'board') {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(440, t);
+      osc.frequency.exponentialRampToValueAtTime(660, t + 0.08);
+      gain.gain.setValueAtTime(0.18, t);
+      gain.gain.exponentialRampToValueAtTime(0.001, t + 0.14);
+      osc.connect(gain);
+      gain.connect(this.sfxGain);
+      osc.start(t);
+      osc.stop(t + 0.15);
+    } else {
+      // depart
+      [440, 554.37, 659.25].forEach((freq, i) => {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(freq, t + i * 0.08);
+        gain.gain.setValueAtTime(0.15, t + i * 0.08);
+        gain.gain.exponentialRampToValueAtTime(0.001, t + i * 0.08 + 0.22);
+        osc.connect(gain);
+        gain.connect(this.sfxGain!);
+        osc.start(t + i * 0.08);
+        osc.stop(t + i * 0.08 + 0.24);
+      });
+    }
   }
 }
 

@@ -30,8 +30,8 @@ export function buildVegetation(scene: THREE.Scene, maxAniso = 4, cache?: Render
     [-72, 24, 1.4],
     [68, -32, 1.4],
     [70, 22, 1.45],
-    [-18, -70, 1.5],
-    [22, -72, 1.4],
+    [-34, -74, 1.45],
+    [34, -74, 1.45],
     [-28, 70, 1.4],
     [32, 72, 1.5],
   ];
@@ -100,7 +100,7 @@ export function buildVegetation(scene: THREE.Scene, maxAniso = 4, cache?: Render
     [66, -6, 1.35],
     [66, 48, 1.4],
     [-66, 42, 1.4],
-    [0, -68, 1.5],
+    [-30, -92, 1.5],
     [0, 70, 1.45],
   ];
   const pineTrunk = new THREE.InstancedMesh(trunkGeo, trunkMat, pineCoords.length);

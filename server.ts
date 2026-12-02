@@ -46,6 +46,12 @@ import {
   RAPIDS_STATION,
   evaluateRapidsTrack,
   getRapidsSeatTransform,
+  FERRIS_CABIN_COUNT,
+  FERRIS_PLATFORM,
+  findFreeSlotInCabin,
+  getBottomFerrisCabin,
+  getFerrisSlotTransform,
+  getNextDockThetaForCabin,
   KART_CHECKPOINT_COUNT,
   KART_COLOR_PRESETS,
   KART_MAX_COUNT,
@@ -374,6 +380,9 @@ function releasePlayerParkClaims(room: ServerRoom, player: ServerPlayer) {
   }
   for (const [sid, pid] of Object.entries(room.rides.rapids.raft.seats)) {
     if (pid === player.id) delete room.rides.rapids.raft.seats[sid];
+  }
+  if (room.rides.ferris?.occupants[player.id]) {
+    delete room.rides.ferris.occupants[player.id];
   }
   for (const k of room.race.karts) {
     if (k.driverId === player.id) {
@@ -1759,6 +1768,130 @@ async function startServer() {
         rapids.vz = start.tangent.z * 6.5;
         io.to(room.code).emit('rides:sfx', { kind: 'rapids_launch', playerId: player.id });
         io.to(room.code).emit('room:state', serializeRoom(room));
+      } else if (kind === 'ferris_dock') {
+        const ferris = room.rides.ferris;
+        if (!ferris || ferris.occupants[player.id]) return;
+        const dist = Math.hypot(player.x - FERRIS_PLATFORM.x, player.z - -71.5);
+        if (dist > 8.5 || Math.abs(player.y - FERRIS_PLATFORM.y) > 3.0) return;
+        if (ferris.phase === 'cruising' || ferris.phase === 'accelerating') {
+          const bottom = getBottomFerrisCabin(ferris.theta);
+          let chosenCabin = bottom.cabinIndex;
+          for (let step = 0; step < FERRIS_CABIN_COUNT; step++) {
+            const cand = (bottom.cabinIndex - step + FERRIS_CABIN_COUNT) % FERRIS_CABIN_COUNT;
+            if (findFreeSlotInCabin(ferris, cand) >= 0) {
+              chosenCabin = cand;
+              break;
+            }
+          }
+          ferris.targetTheta = getNextDockThetaForCabin(ferris.theta, chosenCabin, 0.04);
+          ferris.phase = 'decelerating';
+          io.to(room.code).emit('room:state', serializeRoom(room));
+        }
+      } else if (kind === 'ferris_board') {
+        const ferris = room.rides.ferris;
+        if (!ferris || ferris.occupants[player.id]) return;
+        const dist = Math.hypot(player.x - FERRIS_PLATFORM.x, player.z - -71.5);
+        if (dist > 8.5 || Math.abs(player.y - FERRIS_PLATFORM.y) > 3.0) return;
+
+        if (ferris.phase !== 'boarding') {
+          if (ferris.phase === 'cruising' || ferris.phase === 'accelerating') {
+            const bottom = getBottomFerrisCabin(ferris.theta);
+            let chosenCabin = bottom.cabinIndex;
+            for (let step = 0; step < FERRIS_CABIN_COUNT; step++) {
+              const cand = (bottom.cabinIndex - step + FERRIS_CABIN_COUNT) % FERRIS_CABIN_COUNT;
+              if (findFreeSlotInCabin(ferris, cand) >= 0) {
+                chosenCabin = cand;
+                break;
+              }
+            }
+            ferris.targetTheta = getNextDockThetaForCabin(ferris.theta, chosenCabin, 0.04);
+            ferris.phase = 'decelerating';
+            io.to(room.code).emit('room:state', serializeRoom(room));
+          }
+          return;
+        }
+
+        const slotIdx = findFreeSlotInCabin(ferris, ferris.dockedCabinIndex);
+        if (slotIdx < 0) return;
+
+        releasePlayerParkClaims(room, player);
+        ferris.occupants[player.id] = {
+          playerId: player.id,
+          cabinIndex: ferris.dockedCabinIndex,
+          slotIndex: slotIdx,
+          posture: 'sit',
+          exitRequested: false,
+          boardedTheta: ferris.theta,
+        };
+        ferris.boardingsTotal += 1;
+        ferris.phaseTimer = Math.max(ferris.phaseTimer, 6.0);
+        const tf = getFerrisSlotTransform(
+          ferris.dockedCabinIndex,
+          slotIdx,
+          'sit',
+          ferris.theta,
+          ferris.cabinSway
+        );
+        player.x = tf.pos.x;
+        player.y = tf.pos.y;
+        player.z = tf.pos.z;
+        io.to(room.code).emit('rides:sfx', { kind: 'ferris_board', playerId: player.id });
+        io.to(room.code).emit('room:state', serializeRoom(room));
+      } else if (kind === 'ferris_next_cabin') {
+        const ferris = room.rides.ferris;
+        if (!ferris || ferris.phase !== 'boarding') return;
+        const dist = Math.hypot(player.x - FERRIS_PLATFORM.x, player.z - -71.5);
+        if (dist > 8.5 || Math.abs(player.y - FERRIS_PLATFORM.y) > 3.0) return;
+        const nextCabin = (ferris.dockedCabinIndex + FERRIS_CABIN_COUNT - 1) % FERRIS_CABIN_COUNT;
+        ferris.targetTheta = getNextDockThetaForCabin(ferris.theta, nextCabin, 0.05);
+        ferris.phase = 'decelerating';
+        io.to(room.code).emit('rides:sfx', { kind: 'ferris_lock' });
+        io.to(room.code).emit('room:state', serializeRoom(room));
+      } else if (kind === 'ferris_launch') {
+        const ferris = room.rides.ferris;
+        if (!ferris || ferris.phase !== 'boarding' || !ferris.occupants[player.id]) return;
+        ferris.phase = 'accelerating';
+        ferris.phaseTimer = 0.85;
+        io.to(room.code).emit('rides:sfx', { kind: 'ferris_lock', playerId: player.id });
+        io.to(room.code).emit('room:state', serializeRoom(room));
+      } else if (kind === 'ferris_posture') {
+        const ferris = room.rides.ferris;
+        const occ = ferris?.occupants[player.id];
+        if (!ferris || !occ) return;
+        occ.posture = occ.posture === 'sit' ? 'stand' : 'sit';
+        const tf = getFerrisSlotTransform(
+          occ.cabinIndex,
+          occ.slotIndex,
+          occ.posture,
+          ferris.theta,
+          ferris.cabinSway
+        );
+        player.x = tf.pos.x;
+        player.y = tf.pos.y;
+        player.z = tf.pos.z;
+        io.to(room.code).emit('room:state', serializeRoom(room));
+      } else if (kind === 'ferris_exit') {
+        const ferris = room.rides.ferris;
+        const occ = ferris?.occupants[player.id];
+        if (!ferris || !occ) return;
+        if (
+          ferris.phase === 'boarding' &&
+          occ.cabinIndex === ferris.dockedCabinIndex &&
+          ferris.doorOpen >= 0.45
+        ) {
+          delete ferris.occupants[player.id];
+          player.x = FERRIS_PLATFORM.exitX;
+          player.y = FERRIS_PLATFORM.exitY;
+          player.z = FERRIS_PLATFORM.exitZ;
+          player.vx = 0;
+          player.vy = 0;
+          player.vz = 0;
+          io.to(room.code).emit('rides:sfx', { kind: 'ferris_exit', playerId: player.id });
+          io.to(room.code).emit('room:state', serializeRoom(room));
+        } else {
+          occ.exitRequested = !occ.exitRequested;
+          io.to(room.code).emit('room:state', serializeRoom(room));
+        }
       }
     });
 
@@ -2015,12 +2148,13 @@ async function startServer() {
         return;
       }
 
-      // While seated on a park seat, roller coaster, drop tower, water rapids raft, or driving a kart, skip pedestrian move override
+      // While seated on a park seat, roller coaster, drop tower, water rapids raft, ferris cabin, or driving a kart, skip pedestrian move override
       const isSeated =
         Object.values(room.park.seats).includes(player.id) ||
         Object.values(room.rides.coaster.seats).includes(player.id) ||
         Object.values(room.rides.tower.seats).includes(player.id) ||
         Object.values(room.rides.rapids.raft.seats).includes(player.id) ||
+        Boolean(room.rides.ferris?.occupants[player.id]) ||
         room.race.karts.some((k) => k.driverId === player.id);
       if (isSeated) {
         player.yaw = Number.isFinite(yaw) ? yaw : player.yaw;
@@ -2051,17 +2185,21 @@ async function startServer() {
       const bound = ARENA_HALF_SIZE - PLAYER_RADIUS - 0.2;
       const inCircuitSide = targetX > 56 || player.x > 56;
       const inRapidsSide = targetX < -56 || player.x < -56;
+      const inFerrisSide = targetZ < -56 || player.z < -56;
       if (inCircuitSide) {
         targetX = Math.max(-bound, Math.min(430, targetX));
         targetZ = Math.max(-320, Math.min(320, targetZ));
       } else if (inRapidsSide) {
         targetX = Math.max(-81.5, Math.min(bound, targetX));
         targetZ = Math.max(-14.0, Math.min(14.0, targetZ));
+      } else if (inFerrisSide) {
+        targetX = Math.max(-24.0, Math.min(24.0, targetX));
+        targetZ = Math.max(-94.0, Math.min(bound, targetZ));
       } else {
         targetX = Math.max(-bound, Math.min(bound, targetX));
         targetZ = Math.max(-bound, Math.min(bound, targetZ));
       }
-      const targetY = Math.max(-15, Math.min(35, ny));
+      const targetY = Math.max(-15, Math.min(65, ny));
 
       // Enforce shared solid walls, closed doors, trees, and terrain floor on server
       const resolved = resolveStaticOverlap(
@@ -2547,6 +2685,23 @@ async function startServer() {
             sp.z = tf.pos.z;
           }
         }
+        if (room.rides.ferris) {
+          for (const [pid, occ] of Object.entries(room.rides.ferris.occupants)) {
+            const sp = room.players.get(pid);
+            if (sp && sp.alive) {
+              const tf = getFerrisSlotTransform(
+                occ.cabinIndex,
+                occ.slotIndex,
+                occ.posture,
+                room.rides.ferris.theta,
+                room.rides.ferris.cabinSway
+              );
+              sp.x = tf.pos.x;
+              sp.y = tf.pos.y;
+              sp.z = tf.pos.z;
+            }
+          }
+        }
         if (rideEvents.coasterLaunched) io.to(room.code).emit('rides:sfx', { kind: 'coaster_launch' });
         if (rideEvents.coasterBraked) io.to(room.code).emit('rides:sfx', { kind: 'coaster_brake' });
         if (rideEvents.coasterFinished) io.to(room.code).emit('rides:sfx', { kind: 'coaster_finish' });
@@ -2561,6 +2716,10 @@ async function startServer() {
         if (rideEvents.rapidsWaterfall) io.to(room.code).emit('rides:sfx', { kind: 'rapids_waterfall' });
         if (rideEvents.rapidsBumped) io.to(room.code).emit('rides:sfx', { kind: 'rapids_bump' });
         if (rideEvents.rapidsFinished) io.to(room.code).emit('rides:sfx', { kind: 'rapids_finish' });
+        if (rideEvents.ferrisDoorOpened) io.to(room.code).emit('rides:sfx', { kind: 'ferris_open' });
+        if (rideEvents.ferrisDoorLocked) io.to(room.code).emit('rides:sfx', { kind: 'ferris_lock' });
+        if (rideEvents.ferrisDeparted) io.to(room.code).emit('rides:sfx', { kind: 'ferris_depart' });
+        if (rideEvents.ferrisArrived) io.to(room.code).emit('rides:sfx', { kind: 'ferris_arrive' });
 
         // Dangerous Coaster Track Collision for Pedestrians
         if (room.rides.coaster.phase === 'running' && room.rides.coaster.speed > 13) {

@@ -32,6 +32,11 @@ import {
   RAPIDS_STATIC_BOXES,
   RAPIDS_STATIC_RAMPS,
 } from './rapidsData.ts';
+import {
+  FERRIS_STATIC_BOXES,
+  FERRIS_STATIC_CYLINDERS,
+  FERRIS_STATIC_RAMPS,
+} from './ferrisData.ts';
 
 export const COLLIDER_PLAYER_RADIUS = 0.55;
 export const COLLIDER_PLAYER_HEIGHT = 1.85;
@@ -52,9 +57,19 @@ export const ALL_STATIC_BOXES: BoxCollider[] = [
   ...RIDE_STATIC_BOXES,
   ...KART_STATIC_OBSTACLES,
   ...RAPIDS_STATIC_BOXES,
+  ...FERRIS_STATIC_BOXES,
 ];
-export const ALL_RAMPS: RampCollider[] = [...RAMPS, ...RIDE_STATIC_RAMPS, ...RAPIDS_STATIC_RAMPS];
-export const ALL_CYLINDERS: CylinderCollider[] = [...CYLINDER_COLLIDERS, ...RIDE_STATIC_CYLINDERS];
+export const ALL_RAMPS: RampCollider[] = [
+  ...RAMPS,
+  ...RIDE_STATIC_RAMPS,
+  ...RAPIDS_STATIC_RAMPS,
+  ...FERRIS_STATIC_RAMPS,
+];
+export const ALL_CYLINDERS: CylinderCollider[] = [
+  ...CYLINDER_COLLIDERS,
+  ...RIDE_STATIC_CYLINDERS,
+  ...FERRIS_STATIC_CYLINDERS,
+];
 
 // === 2D UNIFORM SPATIAL HASH BROAD-PHASE (CELL_SIZE = 16m) ===
 const HASH_CELL_SIZE = 16;
@@ -757,8 +772,13 @@ export function stepPlayerSubstep(state: PhysicsState, opts: StepPhysicsOptions)
   if (opts.allowCircuitAccess) {
     if (state.x >= -bound && state.x <= bound) {
       if (state.z < -bound) {
-        state.z = -bound;
-        if (state.vz < 0) state.vz = 0;
+        if (state.z >= -59.8 && Math.abs(state.x) > 4.4) {
+          state.z = -bound;
+          if (state.vz < 0) state.vz = 0;
+        } else {
+          state.x = clamp(state.x, -23.4, 23.4);
+          state.z = clamp(state.z, -93.4, -57.5);
+        }
       } else if (state.z > bound) {
         state.z = bound;
         if (state.vz > 0) state.vz = 0;
@@ -1023,7 +1043,12 @@ export function resolveStaticOverlap(
   }
 
   const bound = ARENA_HALF_SIZE - COLLIDER_PLAYER_RADIUS - 0.25;
-  if (allowCircuitAccess && tmp.x < -bound) {
+  if (allowCircuitAccess && tmp.z < -bound && tmp.x >= -25 && tmp.x <= 25) {
+    tmp.x = clamp(tmp.x, -23.4, 23.4);
+    tmp.z = clamp(tmp.z, -93.4, -57.5);
+    const floor = getTerrainHeightAt(tmp.x, tmp.z);
+    if (tmp.y < floor) tmp.y = floor;
+  } else if (allowCircuitAccess && tmp.x < -bound) {
     tmp.x = clamp(tmp.x, -80.95, -57.5);
     tmp.z = clamp(tmp.z, -13.1, 13.1);
     const floor = getTerrainHeightAt(tmp.x, tmp.z);

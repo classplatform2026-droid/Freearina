@@ -7,8 +7,11 @@ import {
   Flag,
   Heart,
   LogOut,
+  Moon,
   RotateCcw,
   SlidersHorizontal,
+  Sun,
+  Sunset,
   Trophy,
   Volume2,
   VolumeX,
@@ -20,6 +23,7 @@ import {
   KillFeedItem,
   MatchPhase,
   PlayerSnapshot,
+  TimeOfDayMode,
   WEAPON_ORDER,
   WEAPONS,
   WeaponId,
@@ -55,6 +59,11 @@ interface GameHUDProps {
   onToggleRideCamera?: () => void;
   onLaunchRide?: () => void;
   onExitKart?: () => void;
+  onFerrisSitStand?: () => void;
+  onFerrisExit?: () => void;
+  onFerrisNextCabin?: () => void;
+  timeOfDay?: TimeOfDayMode;
+  onCycleTimeOfDay?: () => void;
 }
 
 function formatClock(sec: number): string {
@@ -112,6 +121,11 @@ export const GameHUD: React.FC<GameHUDProps> = ({
   onToggleRideCamera,
   onLaunchRide,
   onExitKart,
+  onFerrisSitStand,
+  onFerrisExit,
+  onFerrisNextCabin,
+  timeOfDay = 'day',
+  onCycleTimeOfDay,
 }) => {
   const localPlayer = players.find((p) => p.id === localPlayerId);
   const spec = WEAPONS[hud.weapon];
@@ -213,6 +227,25 @@ export const GameHUD: React.FC<GameHUDProps> = ({
               >
                 <SlidersHorizontal className="w-3.5 h-3.5" />
               </button>
+
+              {onCycleTimeOfDay && (
+                <button
+                  type="button"
+                  onClick={onCycleTimeOfDay}
+                  title={`Time: ${timeOfDay.toUpperCase()} (click to switch)`}
+                  aria-label="Switch Time of Day"
+                  className="h-8 px-2 rounded-lg bg-slate-950/80 border border-white/15 text-amber-300 hover:bg-slate-900 flex items-center justify-center gap-1 text-[10px] font-bold uppercase"
+                >
+                  {timeOfDay === 'night' ? (
+                    <Moon className="w-3.5 h-3.5 text-indigo-300" />
+                  ) : timeOfDay === 'sunset' ? (
+                    <Sunset className="w-3.5 h-3.5 text-orange-300" />
+                  ) : (
+                    <Sun className="w-3.5 h-3.5 text-amber-300" />
+                  )}
+                  <span className="hidden md:inline">{timeOfDay}</span>
+                </button>
+              )}
             </div>
 
             {/* Compact Upper-Left Health Strip (hidden when driving or in Kart Grand Prix) */}
@@ -489,10 +522,21 @@ export const GameHUD: React.FC<GameHUDProps> = ({
 
       {/* Unified Context Interaction Prompt */}
       {hudVisible && phase === 'playing' && hud.alive && hud.interactPrompt && (
-        <div className="absolute bottom-20 sm:bottom-24 left-1/2 -translate-x-1/2 px-3 py-1 rounded-lg bg-slate-950/75 backdrop-blur-sm border border-amber-400/45 text-[11px] font-semibold text-amber-200 shadow whitespace-nowrap max-w-[88vw] truncate">
-          {isTouchLayout && hud.interactActionLabel
-            ? hud.interactPrompt.replace(/^Press E to /i, `Tap ${hud.interactActionLabel} to `)
-            : hud.interactPrompt}
+        <div className="absolute bottom-20 sm:bottom-24 left-1/2 -translate-x-1/2 px-3 py-1 rounded-lg bg-slate-950/85 border border-amber-400/45 text-[11px] font-semibold text-amber-200 shadow whitespace-nowrap max-w-[90vw] flex items-center gap-2 pointer-events-auto">
+          <span className="truncate">
+            {isTouchLayout && hud.interactActionLabel
+              ? hud.interactPrompt.replace(/^Press E to /i, `Tap ${hud.interactActionLabel} to `)
+              : hud.interactPrompt}
+          </span>
+          {!isTouchLayout && !hud.isRiding && hud.interactActionLabel === 'Board Cabin' && onFerrisNextCabin && (
+            <button
+              type="button"
+              onClick={onFerrisNextCabin}
+              className="px-2 py-0.5 rounded bg-sky-400 text-slate-950 font-bold hover:bg-sky-300 shrink-0"
+            >
+              Next Cabin [R]
+            </button>
+          )}
         </div>
       )}
 
@@ -517,17 +561,41 @@ export const GameHUD: React.FC<GameHUDProps> = ({
             </div>
           )}
           {hud.isRiding && hud.rideName && (
-            <div className="px-2.5 py-1 rounded-lg bg-slate-950/80 backdrop-blur-sm border border-orange-400/45 text-[11px] font-semibold text-white flex items-center gap-2 shadow">
+            <div className="px-2.5 py-1 rounded-lg bg-slate-950/88 border border-orange-400/45 text-[11px] font-semibold text-white flex flex-wrap items-center justify-center gap-2 shadow max-w-[94vw]">
               <span className="text-orange-300">{hud.rideName}</span>
-              <span className="text-amber-300 tabular-nums uppercase">
-                {hud.ridePhase === 'boarding'
-                  ? `${Math.ceil(hud.rideCountdown)}s`
-                  : hud.ridePhase === 'top_pause'
-                    ? 'SUMMIT'
-                    : hud.ridePhase === 'dropping'
-                      ? 'DROP!'
-                      : hud.ridePhase}
-              </span>
+              {hud.isFerrisRide ? (
+                <>
+                  <span className="text-sky-300 font-mono-nums">
+                    Cabin #{hud.ferrisCabinNumber} ({hud.ferrisCabinRiders}/4)
+                  </span>
+                  <span className="text-emerald-300 font-mono-nums">{Math.round(hud.ferrisAltitudeMeters)}m</span>
+                  <span
+                    className={`uppercase font-bold ${
+                      hud.ferrisDoorOpen
+                        ? 'text-emerald-300'
+                        : hud.ferrisExitRequested
+                          ? 'text-amber-300'
+                          : 'text-rose-300'
+                    }`}
+                  >
+                    {hud.ferrisDoorOpen
+                      ? `DOORS OPEN · ${Math.ceil(hud.rideCountdown)}s`
+                      : hud.ferrisExitRequested
+                        ? 'STOP QUEUED'
+                        : 'LOCKED'}
+                  </span>
+                </>
+              ) : (
+                <span className="text-amber-300 tabular-nums uppercase">
+                  {hud.ridePhase === 'boarding'
+                    ? `${Math.ceil(hud.rideCountdown)}s`
+                    : hud.ridePhase === 'top_pause'
+                      ? 'SUMMIT'
+                      : hud.ridePhase === 'dropping'
+                        ? 'DROP!'
+                        : hud.ridePhase}
+                </span>
+              )}
               {!isTouchLayout && (
                 <>
                   {hud.ridePhase === 'boarding' && onLaunchRide && (
@@ -536,7 +604,16 @@ export const GameHUD: React.FC<GameHUDProps> = ({
                       onClick={onLaunchRide}
                       className="px-2 py-0.5 rounded bg-emerald-400 text-slate-950 font-bold hover:bg-emerald-300"
                     >
-                      Launch [F]
+                      {hud.isFerrisRide ? 'Depart [F]' : 'Launch [F]'}
+                    </button>
+                  )}
+                  {hud.isFerrisRide && onFerrisSitStand && (
+                    <button
+                      type="button"
+                      onClick={onFerrisSitStand}
+                      className="px-2 py-0.5 rounded bg-violet-400 text-slate-950 font-bold hover:bg-violet-300"
+                    >
+                      {hud.ferrisPosture === 'sit' ? 'Stand [C]' : 'Sit [C]'}
                     </button>
                   )}
                   {onToggleRideCamera && (
@@ -546,6 +623,25 @@ export const GameHUD: React.FC<GameHUDProps> = ({
                       className="px-2 py-0.5 rounded bg-sky-400 text-slate-950 font-bold hover:bg-sky-300"
                     >
                       {hud.rideThirdPerson ? '1st [V]' : '3rd [V]'}
+                    </button>
+                  )}
+                  {hud.isFerrisRide && onFerrisExit && (
+                    <button
+                      type="button"
+                      onClick={onFerrisExit}
+                      className={`px-2 py-0.5 rounded font-bold ${
+                        hud.ferrisDoorOpen
+                          ? 'bg-amber-400 text-slate-950 hover:bg-amber-300'
+                          : hud.ferrisExitRequested
+                            ? 'bg-rose-400 text-slate-950 hover:bg-rose-300'
+                            : 'bg-amber-300 text-slate-950 hover:bg-amber-200'
+                      }`}
+                    >
+                      {hud.ferrisDoorOpen
+                        ? 'Exit [E]'
+                        : hud.ferrisExitRequested
+                          ? 'Cancel [E]'
+                          : 'Stop [E]'}
                     </button>
                   )}
                 </>

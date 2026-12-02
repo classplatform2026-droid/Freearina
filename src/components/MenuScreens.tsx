@@ -21,6 +21,7 @@ import {
   KART_COLOR_PRESETS,
   MAX_PLAYERS_PER_ROOM,
   RoomStatePayload,
+  TimeOfDayMode,
   WEAPONS,
   WEAPON_ORDER,
 } from '../shared/gameConfig';
@@ -651,7 +652,8 @@ export const HowToPlayModal: React.FC<HowToPlayModalProps> = ({ open, onClose })
               <li>Space · Jump (or Handbrake/Drift in Go-Kart)</li>
               <li>Shift · Sprint (or Nitro Boost in Go-Kart)</li>
               <li>E · Enter/Exit Go-Kart, Rides, Arcade & Shop</li>
-              <li>R · Reload · 1 / 2 / 3 / 4 · Switch weapons</li>
+              <li>C · Sit/Stand in Sky Wheel · V · 1st/3rd Ride Camera</li>
+              <li>R · Reload / Next Sky Wheel Cabin · 1-4 · Weapons</li>
             </ul>
           </div>
 
@@ -691,12 +693,14 @@ export const HowToPlayModal: React.FC<HowToPlayModalProps> = ({ open, onClose })
 interface SettingsModalProps {
   open: boolean;
   quality: GraphicsQuality;
+  timeOfDay: TimeOfDayMode;
   sensitivity: number;
   muted: boolean;
   musicEnabled: boolean;
   touchMode: TouchModeSetting;
   hudPrefs: HudPreferences;
   onChangeQuality: (q: GraphicsQuality) => void;
+  onChangeTimeOfDay: (t: TimeOfDayMode) => void;
   onChangeSensitivity: (s: number) => void;
   onToggleMute: () => void;
   onToggleMusic: () => void;
@@ -708,12 +712,14 @@ interface SettingsModalProps {
 export const SettingsModal: React.FC<SettingsModalProps> = ({
   open,
   quality,
+  timeOfDay,
   sensitivity,
   muted,
   musicEnabled,
   touchMode,
   hudPrefs,
   onChangeQuality,
+  onChangeTimeOfDay,
   onChangeSensitivity,
   onToggleMute,
   onToggleMusic,
@@ -752,6 +758,26 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   }`}
                 >
                   {q}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div>
+            <div className="text-xs font-bold text-slate-300 mb-1.5">Time of Day &amp; Sky</div>
+            <div className="grid grid-cols-3 gap-2">
+              {(['day', 'sunset', 'night'] as TimeOfDayMode[]).map((t) => (
+                <button
+                  key={t}
+                  type="button"
+                  onClick={() => onChangeTimeOfDay(t)}
+                  className={`h-10 rounded-xl font-bold capitalize border ${
+                    timeOfDay === t
+                      ? 'bg-violet-400 border-white text-slate-950'
+                      : 'bg-slate-950 border-white/15 text-slate-200'
+                  }`}
+                >
+                  {t}
                 </button>
               ))}
             </div>

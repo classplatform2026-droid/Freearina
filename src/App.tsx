@@ -20,6 +20,7 @@ import {
   GraphicsQuality,
   KillFeedItem,
   RoomStatePayload,
+  TimeOfDayMode,
   WEAPONS,
   WeaponId,
   createInitialCityFeaturesState,
@@ -89,6 +90,13 @@ const DEFAULT_HUD: LocalHudSnapshot = {
   rideCountdown: 0,
   rideThirdPerson: false,
   rideCanExit: false,
+  isFerrisRide: false,
+  ferrisCabinNumber: 1,
+  ferrisCabinRiders: 0,
+  ferrisPosture: 'sit',
+  ferrisDoorOpen: false,
+  ferrisExitRequested: false,
+  ferrisAltitudeMeters: 0,
   inKart: false,
   kartId: null,
   kartColorId: null,
@@ -150,6 +158,7 @@ export default function App() {
   const [howToOpen, setHowToOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [quality, setQuality] = useState<GraphicsQuality>('medium');
+  const [timeOfDay, setTimeOfDay] = useState<TimeOfDayMode>('day');
   const [sensitivity, setSensitivity] = useState(1.0);
   const [muted, setMuted] = useState(false);
   const [musicEnabled, setMusicEnabled] = useState(true);
@@ -617,6 +626,17 @@ export default function App() {
     engineRef.current?.setQuality(q);
   };
 
+  const handleTimeOfDayChange = (t: TimeOfDayMode) => {
+    setTimeOfDay(t);
+    engineRef.current?.setTimeOfDay(t);
+  };
+
+  const handleCycleTimeOfDay = () => {
+    const order: TimeOfDayMode[] = ['day', 'sunset', 'night'];
+    const next = order[(order.indexOf(timeOfDay) + 1) % order.length];
+    handleTimeOfDayChange(next);
+  };
+
   const handleSensitivityChange = (s: number) => {
     setSensitivity(s);
     engineRef.current?.setSensitivity(s);
@@ -712,6 +732,11 @@ export default function App() {
           onToggleRideCamera={() => engineRef.current?.toggleRideCamera()}
           onLaunchRide={() => engineRef.current?.launchCurrentRide()}
           onExitKart={() => engineRef.current?.exitKart()}
+          onFerrisSitStand={() => engineRef.current?.toggleFerrisPosture()}
+          onFerrisExit={() => engineRef.current?.triggerInteractDoor()}
+          onFerrisNextCabin={() => engineRef.current?.requestFerrisNextCabin()}
+          timeOfDay={timeOfDay}
+          onCycleTimeOfDay={handleCycleTimeOfDay}
         />
       )}
 
@@ -767,6 +792,10 @@ export default function App() {
         kartBoosting={hud.kartBoosting}
         onKartInput={(patch) => engineRef.current?.setKartTouchInput(patch)}
         onExitKart={() => engineRef.current?.exitKart()}
+        isFerrisRide={hud.isFerrisRide}
+        ferrisPosture={hud.ferrisPosture}
+        onFerrisSitStand={() => engineRef.current?.toggleFerrisPosture()}
+        onFerrisNextCabin={() => engineRef.current?.requestFerrisNextCabin()}
       />
 
       {/* Landscape Orientation Nudge on Narrow Portrait Mobile */}
@@ -823,12 +852,14 @@ export default function App() {
       <SettingsModal
         open={settingsOpen}
         quality={quality}
+        timeOfDay={timeOfDay}
         sensitivity={sensitivity}
         muted={muted}
         musicEnabled={musicEnabled}
         touchMode={touchMode}
         hudPrefs={hudPrefs}
         onChangeQuality={handleQualityChange}
+        onChangeTimeOfDay={handleTimeOfDayChange}
         onChangeSensitivity={handleSensitivityChange}
         onToggleMute={handleToggleMute}
         onToggleMusic={handleToggleMusic}

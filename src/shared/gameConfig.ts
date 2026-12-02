@@ -3,6 +3,7 @@ export * from './parkData.ts';
 export * from './cityFeaturesData.ts';
 export * from './ridesData.ts';
 export * from './rapidsData.ts';
+export * from './ferrisData.ts';
 export * from './kartTrackData.ts';
 import type { ParkStateSnapshot } from './parkData.ts';
 import type { CityFeaturesStateSnapshot } from './cityFeaturesData.ts';
@@ -14,6 +15,8 @@ export type GameMode = 'ffa' | 'team' | 'knockout' | 'slipper' | 'race';
 export type WeaponId = 'banana' | 'water' | 'rocket' | 'plunger' | 'slipper';
 
 export type GraphicsQuality = 'low' | 'medium' | 'high' | 'ultra';
+
+export type TimeOfDayMode = 'day' | 'sunset' | 'night';
 
 export interface WeaponSpec {
   id: WeaponId;
