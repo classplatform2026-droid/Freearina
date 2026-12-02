@@ -90,9 +90,17 @@ import {
   queryTrackSurface,
   resolveKartPairCollision,
   stepKartPhysics,
+  ActiveChallengeSnapshot,
+  FREEROAM_WEAPON_ORDER,
+  QUICK_EMOTES,
+  TARGET_SHOOT_LAYOUT,
+  WEAPON_SHOP_POS,
+  getFreeRoamZoneInfo,
+  isMeleeWeapon,
 } from '../shared/gameConfig';
 import { buildBuildingsAndDoors, DoorVisual } from '../world/buildings';
 import { CityFeatures3DHandle, buildCityFeatures3D } from '../world/cityFeatures3D';
+import { FreeRoamVisualRefs, buildFreeRoamVisuals } from '../world/freeroamVisuals';
 import { WorldLightingRefs, buildWorldLighting } from '../world/lighting';
 import { ParkVisualRefs, buildInteractivePark } from '../world/parkInteractive';
 import { AnimatedWorldProps, buildPropsAndLandmarks } from '../world/props';
@@ -185,6 +193,13 @@ export interface LocalHudSnapshot {
   raceCurrentLapMs: number;
   raceBestLapMs: number | null;
   raceStandings: RacePlayerProgress[];
+  pvpEnabled: boolean;
+  activeChallengeId: string | null;
+  currentZoneKind: 'safe' | 'open' | 'pvp';
+  currentZoneLabel: string;
+  playerX: number;
+  playerZ: number;
+  waypointLabel: string | null;
 }
 
 export interface ChaosEngineCallbacks {
@@ -225,7 +240,9 @@ export interface ChaosEngineCallbacks {
     sampleIdx: number;
   }) => void;
   onOpenShop?: () => void;
+  onOpenArmory?: () => void;
   onOpenArcade?: (gameId: ArcadeGameId) => void;
+  onChallengeTargetHitEmit?: (targetIndex: number) => void;
   onHudUpdate: (hud: LocalHudSnapshot) => void;
 }
 
@@ -343,7 +360,14 @@ export class ChaosEngine {
     rocket: WEAPONS.rocket.maxAmmo,
     plunger: WEAPONS.plunger.maxAmmo,
     slipper: WEAPONS.slipper.maxAmmo,
+    knife: WEAPONS.knife.maxAmmo,
+    boxing: WEAPONS.boxing.maxAmmo,
   };
+  private freeroamVisuals!: FreeRoamVisualRefs;
+  private localPvpEnabled = false;
+  private localActiveChallengeId: string | null = null;
+  private activeChallengeRef: ActiveChallengeSnapshot | null = null;
+  private waypointTarget: { x: number; z: number; label: string } | null = null;
   private lastFireAt = 0;
   private reloadEndAt = 0;
   private soakedUntil = 0;
@@ -583,6 +607,7 @@ export class ChaosEngine {
     this.rapidsVisuals = buildRapids3D(this.scene, maxAniso, this.isSoftwareGl);
     this.ferrisVisuals = buildFerrisWheel3D(this.scene, maxAniso);
     this.circuitVisuals = buildKartCircuit3D(this.scene, maxAniso);
+    this.freeroamVisuals = buildFreeRoamVisuals(this.scene);
     this.kartVisuals = [];
     for (let i = 0; i < KART_MAX_COUNT; i++) {
       const preset = KART_COLOR_PRESETS[i % KART_COLOR_PRESETS.length];
@@ -606,7 +631,7 @@ export class ChaosEngine {
     this.weaponMount.position.set(0.32, -0.28, -0.45);
     this.camera.add(this.weaponMount);
 
-    const allIds: WeaponId[] = ['banana', 'water', 'rocket', 'plunger', 'slipper'];
+    const allIds: WeaponId[] = ['banana', 'water', 'rocket', 'plunger', 'slipper', 'knife', 'boxing'];
     for (const id of allIds) {
       const vm = createWeaponViewModel(id);
       vm.visible = id === this.currentWeapon;
@@ -995,9 +1020,21 @@ export class ChaosEngine {
     this.remotePlayers.clear();
   }
 
-  public reconcileServerPosition(x: number, y: number, z: number) {
+  public reconcileServerPosition(x: number, y: number, z: number, yaw?: number) {
     this.playerPos.set(x, y, z);
     this.playerVel.set(0, Math.max(0, this.playerVel.y), 0);
+    if (typeof yaw === 'number' && Number.isFinite(yaw)) {
+      this.yaw = yaw;
+    }
+  }
+
+  public setWaypoint(x: number, z: number, label: string) {
+    this.waypointTarget = { x, z, label };
+    this.showTrickBanner(`Waypoint Set: ${label}`);
+  }
+
+  public clearWaypoint() {
+    this.waypointTarget = null;
   }
 
   public syncMultiplayerState(
@@ -1011,7 +1048,8 @@ export class ChaosEngine {
     cityState?: CityFeaturesStateSnapshot,
     ridesState?: RidesStateSnapshot,
     raceState?: RaceStateSnapshot,
-    countdownRemaining = 0
+    countdownRemaining = 0,
+    challenges: ActiveChallengeSnapshot[] = []
   ) {
     this.mode = 'multiplayer';
     this.matchPhase = phase;
@@ -1019,6 +1057,7 @@ export class ChaosEngine {
     this.currentGameMode = gameMode;
     this.raceCountdownRemaining = countdownRemaining;
     this.serverTimeOffsetMs = serverTime - Date.now();
+    this.activeChallengeRef = challenges.find((c) => c.playerIds.includes(localId)) ?? null;
     this.weaponMount.visible =
       gameMode !== 'race' && !this.localKartId && (phase === 'playing' || phase === 'countdown');
     this.clearPracticeDummies();
@@ -1237,6 +1276,8 @@ export class ChaosEngine {
         this.health = p.health;
         this.maxHealth = p.maxHealth;
         this.localCoins = p.coins ?? this.localCoins;
+        this.localPvpEnabled = Boolean(p.pvpEnabled);
+        this.localActiveChallengeId = p.activeChallengeId ?? null;
         this.unlockedWeapons = p.unlockedWeapons;
         this.stuckPlungers = p.stuckPlungers;
         this.soakedUntil = p.soakedUntil;
@@ -1301,6 +1342,12 @@ export class ChaosEngine {
       remote.maxHealth = p.maxHealth;
 
       updateNameplateSprite(remote.visual.nameplate, p.name, displayColor, p.health / Math.max(1, p.maxHealth));
+      if (p.emote && Date.now() < p.emote.until) {
+        const emDef = QUICK_EMOTES.find((e) => e.id === p.emote!.id);
+        remote.visual.setEmote(emDef?.badge ?? null, emDef?.color ?? '#FACC15');
+      } else {
+        remote.visual.setEmote(null);
+      }
 
       if (remote.stuckPlungers !== p.stuckPlungers) {
         remote.stuckPlungers = p.stuckPlungers;
@@ -1998,7 +2045,7 @@ export class ChaosEngine {
     if (this.slidingActive || this.overlayOpen) return null;
 
     if (this.localKartId) {
-      if (this.mode === 'multiplayer' && this.currentGameMode === 'race') {
+      if ((this.mode === 'multiplayer' && this.currentGameMode === 'race') || this.localActiveChallengeId) {
         return {
           kind: 'occupied',
           prompt: 'WASD Drive · Space Drift · Shift Nitro Boost',
@@ -2297,6 +2344,20 @@ export class ChaosEngine {
         kind: 'open_shop',
         prompt: 'Press E to Open Mini Shop Counter',
         actionLabel: 'Shop',
+      };
+    }
+
+    // Free Roam Weapon Armory Counter
+    if (
+      this.mode === 'multiplayer' &&
+      this.currentGameMode === 'freeroam' &&
+      Math.hypot(this.playerPos.x - WEAPON_SHOP_POS.x, this.playerPos.z - WEAPON_SHOP_POS.z) < 3.5 &&
+      Math.abs(this.playerPos.y) < 2.2
+    ) {
+      return {
+        kind: 'open_armory',
+        prompt: 'Press E to Open Weapon Armory',
+        actionLabel: 'Armory',
       };
     }
 
@@ -2826,6 +2887,11 @@ export class ChaosEngine {
       return;
     }
 
+    if (ctx.kind === 'open_armory') {
+      this.callbacks.onOpenArmory?.();
+      return;
+    }
+
     if (ctx.kind === 'open_arcade' && ctx.arcadeId) {
       this.callbacks.onOpenArcade?.(ctx.arcadeId);
       return;
@@ -3152,14 +3218,12 @@ export class ChaosEngine {
       } else {
         this.triggerReload();
       }
-    } else if (e.code === 'Digit1') {
-      this.switchWeapon(WEAPON_ORDER[0]);
-    } else if (e.code === 'Digit2') {
-      this.switchWeapon(WEAPON_ORDER[1]);
-    } else if (e.code === 'Digit3') {
-      this.switchWeapon(WEAPON_ORDER[2]);
-    } else if (e.code === 'Digit4') {
-      this.switchWeapon(WEAPON_ORDER[3]);
+    } else if (e.code === 'Digit1' || e.code === 'Digit2' || e.code === 'Digit3' || e.code === 'Digit4' || e.code === 'Digit5' || e.code === 'Digit6' || e.code === 'Digit7') {
+      const slotIdx = Number(e.code.replace('Digit', '')) - 1;
+      const order = this.currentGameMode === 'freeroam' ? FREEROAM_WEAPON_ORDER : WEAPON_ORDER;
+      if (order[slotIdx]) {
+        this.switchWeapon(order[slotIdx]);
+      }
     }
   };
 
@@ -3192,13 +3256,13 @@ export class ChaosEngine {
     const spec = WEAPONS[this.currentWeapon];
     if (now - this.lastFireAt < spec.fireRateMs) return;
 
-    if (this.currentWeapon !== 'slipper' && this.ammo[this.currentWeapon] <= 0) {
+    if (!isMeleeWeapon(this.currentWeapon) && this.ammo[this.currentWeapon] <= 0) {
       this.triggerReload();
       return;
     }
 
     this.lastFireAt = now;
-    if (this.currentWeapon !== 'slipper') {
+    if (!isMeleeWeapon(this.currentWeapon)) {
       this.ammo[this.currentWeapon] -= 1;
     }
 
@@ -3212,7 +3276,7 @@ export class ChaosEngine {
       this.callbacks.onShootEmit({ dx: _v1.x, dy: _v1.y, dz: _v1.z }, this.currentWeapon);
     }
 
-    if (this.currentWeapon !== 'slipper') {
+    if (!isMeleeWeapon(this.currentWeapon)) {
       const ox = this.playerPos.x + _v1.x * 0.65;
       const oy = this.playerPos.y + PLAYER_EYE_HEIGHT - 0.1 + _v1.y * 0.65;
       const oz = this.playerPos.z + _v1.z * 0.65;
@@ -4016,8 +4080,7 @@ export class ChaosEngine {
       d.group.rotation.z = Math.sin(this.elapsedTime * 2 + d.phase) * 0.08;
     }
 
-    this.worldProps.fountainJet.scale.y = 0.85 + Math.sin(this.elapsedTime * 7) * 0.2;
-    this.worldProps.fountainJet.rotation.y += dt * 2.2;
+    this.worldProps.updateFountain(this.elapsedTime, dt, Date.now() < this.parkState.fountainBurstUntil);
     this.worldProps.roundabout.rotation.y += dt * 0.9;
     this.worldProps.statueTop.rotation.y += dt * 0.35;
     if (this.exhaustFan) {
@@ -4029,6 +4092,12 @@ export class ChaosEngine {
         if (c.position.x > 420) c.position.x = -120;
       }
     }
+
+    if (this.waypointTarget && Math.hypot(this.playerPos.x - this.waypointTarget.x, this.playerPos.z - this.waypointTarget.z) < 4.5) {
+      this.showTrickBanner(`Arrived at ${this.waypointTarget.label}!`);
+      this.waypointTarget = null;
+    }
+    this.freeroamVisuals?.update(this.elapsedTime, this.activeChallengeRef, this.localPlayerId, this.waypointTarget);
 
     // Step Interactive Park Physics (local authoritative in Explore/Practice, smooth prediction in MP)
     if (this.parkVisuals) {
@@ -4529,6 +4598,27 @@ export class ChaosEngine {
               this.practiceScore += 1;
               sound.playHitmarker(true);
               this.triggerImpactFX(p.weapon, p.pos.x, p.pos.y, p.pos.z, true);
+              hit = true;
+              break;
+            }
+          }
+          if (hit) break;
+        }
+
+        if (
+          p.ownerId === this.localPlayerId &&
+          this.activeChallengeRef?.type === 'target_shoot' &&
+          this.activeChallengeRef.phase === 'active'
+        ) {
+          for (const tIdx of this.activeChallengeRef.activeTargetIndices) {
+            const tSpec = TARGET_SHOOT_LAYOUT[tIdx];
+            if (!tSpec) continue;
+            if (Math.hypot(p.pos.x - tSpec.x, p.pos.y - tSpec.y, p.pos.z - tSpec.z) <= tSpec.radius + 0.35) {
+              p.active = false;
+              p.mesh.visible = false;
+              sound.playHitmarker(true);
+              this.spawnParticles(tSpec.x, tSpec.y, tSpec.z, 0xfacc15, 12, 7);
+              this.callbacks.onChallengeTargetHitEmit?.(tIdx);
               hit = true;
               break;
             }
@@ -5104,6 +5194,7 @@ export class ChaosEngine {
           : null;
         const nowWallMs = Date.now();
 
+        const zoneInfo = getFreeRoamZoneInfo(this.playerPos.x, this.playerPos.z);
         this.callbacks.onHudUpdate({
           health: this.health,
           maxHealth: this.maxHealth,
@@ -5181,6 +5272,13 @@ export class ChaosEngine {
               : 0,
           raceBestLapMs: myRaceProg ? myRaceProg.bestLapMs : this.localExploreLap.bestLapMs,
           raceStandings: this.raceState.standings,
+          pvpEnabled: this.localPvpEnabled,
+          activeChallengeId: this.localActiveChallengeId,
+          currentZoneKind: zoneInfo.kind,
+          currentZoneLabel: zoneInfo.label,
+          playerX: this.playerPos.x,
+          playerZ: this.playerPos.z,
+          waypointLabel: this.waypointTarget?.label ?? null,
         });
       }
     }

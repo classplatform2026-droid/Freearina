@@ -5,14 +5,16 @@ export * from './ridesData.ts';
 export * from './rapidsData.ts';
 export * from './ferrisData.ts';
 export * from './kartTrackData.ts';
+export * from './freeroamData.ts';
 import type { ParkStateSnapshot } from './parkData.ts';
 import type { CityFeaturesStateSnapshot } from './cityFeaturesData.ts';
 import type { RidesStateSnapshot } from './ridesData.ts';
 import type { RaceStateSnapshot } from './kartTrackData.ts';
+import type { ActiveChallengeSnapshot, PlayerProfileStats, QuickEmoteId } from './freeroamData.ts';
 
-export type GameMode = 'ffa' | 'team' | 'knockout' | 'slipper' | 'race';
+export type GameMode = 'ffa' | 'team' | 'knockout' | 'slipper' | 'race' | 'freeroam';
 
-export type WeaponId = 'banana' | 'water' | 'rocket' | 'plunger' | 'slipper';
+export type WeaponId = 'banana' | 'water' | 'rocket' | 'plunger' | 'slipper' | 'knife' | 'boxing';
 
 export type GraphicsQuality = 'low' | 'medium' | 'high' | 'ultra';
 
@@ -128,9 +130,50 @@ export const WEAPONS: Record<WeaponId, WeaponSpec> = {
     unlockKills: 0,
     description: 'Supersonic foam sandal slap with absurd knockback.',
   },
+  knife: {
+    id: 'knife',
+    name: 'Combat Knife',
+    shortName: 'Knife',
+    slot: 5,
+    damage: 34,
+    fireRateMs: 280,
+    maxAmmo: 99,
+    reloadTimeMs: 400,
+    knockback: 8.5,
+    projectileSpeed: 0,
+    gravity: 0,
+    splashRadius: 0,
+    meleeRange: 2.9,
+    color: '#CBD5E1',
+    unlockKills: 0,
+    description: 'Quick-slash melee blade built for tight 1v1 duels.',
+  },
+  boxing: {
+    id: 'boxing',
+    name: 'Boxing Gloves',
+    shortName: 'Boxing',
+    slot: 6,
+    damage: 25,
+    fireRateMs: 290,
+    maxAmmo: 99,
+    reloadTimeMs: 400,
+    knockback: 18.5,
+    projectileSpeed: 0,
+    gravity: 0,
+    splashRadius: 0,
+    meleeRange: 2.8,
+    color: '#EF4444',
+    unlockKills: 0,
+    description: 'Heavy padded fists that launch opponents across the ring.',
+  },
 };
 
 export const WEAPON_ORDER: WeaponId[] = ['banana', 'water', 'rocket', 'plunger'];
+export const FREEROAM_WEAPON_ORDER: WeaponId[] = ['banana', 'water', 'rocket', 'plunger', 'slipper', 'knife', 'boxing'];
+
+export function isMeleeWeapon(w: WeaponId): boolean {
+  return w === 'slipper' || w === 'knife' || w === 'boxing';
+}
 
 export interface GameModeInfo {
   id: GameMode;
@@ -180,6 +223,14 @@ export const GAME_MODES: Record<GameMode, GameModeInfo> = {
     shortDesc: '8-player 2.25km Mega Circuit race! Drift, boost & claim 1st.',
     matchDurationSec: 720,
     scoreLimit: 3,
+    knockbackMult: 1.0,
+  },
+  freeroam: {
+    id: 'freeroam',
+    name: 'Chaos City Free Roam',
+    shortDesc: 'Persistent open world! Activities, shops, challenges & social hangout.',
+    matchDurationSec: 0,
+    scoreLimit: 0,
     knockbackMult: 1.0,
   },
 };
@@ -232,6 +283,11 @@ export interface PlayerSnapshot {
   respawnAt: number;
   coins?: number;
   kartColorId?: string;
+  pvpEnabled?: boolean;
+  activeChallengeId?: string | null;
+  friendCode?: string;
+  profileStats?: PlayerProfileStats;
+  emote?: { id: QuickEmoteId; until: number } | null;
 }
 
 export interface RoomSettings {
@@ -259,6 +315,7 @@ export interface RoomStatePayload {
   city?: CityFeaturesStateSnapshot;
   rides?: RidesStateSnapshot;
   race?: RaceStateSnapshot;
+  challenges?: ActiveChallengeSnapshot[];
   serverTime: number;
 }
 

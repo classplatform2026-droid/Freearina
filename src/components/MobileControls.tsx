@@ -17,7 +17,7 @@ import {
   X,
   Zap,
 } from 'lucide-react';
-import { WEAPONS, WeaponId } from '../shared/gameConfig';
+import { WEAPONS, WeaponId, isMeleeWeapon } from '../shared/gameConfig';
 import { ControlLayoutMode, HudPreferences } from '../shared/hudPreferences';
 
 interface MobileControlsProps {
@@ -458,7 +458,7 @@ export const MobileControls: React.FC<MobileControlsProps> = ({
   );
 
   const reloadButton =
-    !exploreMode && !isRiding ? (
+    !exploreMode && !isRiding && !isMeleeWeapon(currentWeapon) ? (
       <button
         type="button"
         aria-label="Reload"

@@ -6,6 +6,7 @@ import { GameHUD } from './components/GameHUD';
 import { MobileControls } from './components/MobileControls';
 import { ShopModal } from './components/ShopModal';
 import { ArcadeModal } from './components/ArcadeModal';
+import { FreeRoamPanel, FreeRoamTab } from './components/FreeRoamPanel';
 import {
   HowToPlayModal,
   LobbyScreen,
@@ -15,11 +16,19 @@ import {
   TouchModeSetting,
 } from './components/MenuScreens';
 import {
+  ActiveChallengeSnapshot,
   ArcadeGameId,
+  ChallengeBestOf,
+  ChallengeType,
+  ChatMessageSnapshot,
   GameMode,
   GraphicsQuality,
   KillFeedItem,
+  PendingChallengeInvite,
+  QuickEmoteId,
+  RoomInviteSnapshot,
   RoomStatePayload,
+  SocialStatePayload,
   TimeOfDayMode,
   WEAPONS,
   WeaponId,
@@ -115,6 +124,13 @@ const DEFAULT_HUD: LocalHudSnapshot = {
   raceCurrentLapMs: 0,
   raceBestLapMs: null,
   raceStandings: [],
+  pvpEnabled: false,
+  activeChallengeId: null,
+  currentZoneKind: 'safe',
+  currentZoneLabel: 'Central Town Square (Safe)',
+  playerX: 0,
+  playerZ: 0,
+  waypointLabel: null,
 };
 
 const FALLBACK_ARCADE_STATE = createInitialCityFeaturesState().arcade;
@@ -153,6 +169,15 @@ export default function App() {
   const [scoreboardOpen, setScoreboardOpen] = useState(false);
   const [shopOpen, setShopOpen] = useState(false);
   const [arcadeGame, setArcadeGame] = useState<ArcadeGameId | null>(null);
+  const [freeRoamTab, setFreeRoamTab] = useState<FreeRoamTab | null>(null);
+  const [chatOpen, setChatOpen] = useState(false);
+  const [socialState, setSocialState] = useState<SocialStatePayload | null>(null);
+  const [chatMessages, setChatMessages] = useState<ChatMessageSnapshot[]>([]);
+  const [incomingChallenge, setIncomingChallenge] = useState<PendingChallengeInvite | null>(null);
+  const [incomingRoomInvite, setIncomingRoomInvite] = useState<RoomInviteSnapshot | null>(null);
+  const [challengeResultBanner, setChallengeResultBanner] = useState<string | null>(null);
+  const playerNameRef = useRef(playerName);
+  playerNameRef.current = playerName;
 
   // Settings
   const [howToOpen, setHowToOpen] = useState(false);
@@ -257,11 +282,17 @@ export default function App() {
       onOpenShop: () => {
         setShopOpen(true);
       },
+      onOpenArmory: () => {
+        setFreeRoamTab('armory');
+      },
       onOpenArcade: (gameId) => {
         setArcadeGame(gameId);
         if (socketRef.current) {
           socketRef.current.emit('city:interact', { kind: 'arcade_join', gameId });
         }
+      },
+      onChallengeTargetHitEmit: (targetIndex) => {
+        socketRef.current?.emit('challenge:targetHit', { targetIndex });
       },
       onHudUpdate: (nextHud) => {
         setHud(nextHud);
@@ -275,10 +306,12 @@ export default function App() {
     };
   }, []);
 
-  // Freeze engine look/shoot/pointer-lock whenever Shop, Arcade, or HUD Customizer is open
+  // Freeze engine look/shoot/pointer-lock whenever Shop, Arcade, FreeRoam modal, Chat, or HUD Customizer is open
   useEffect(() => {
-    engineRef.current?.setOverlayOpen(shopOpen || arcadeGame !== null || hudCustomizing);
-  }, [shopOpen, arcadeGame, hudCustomizing]);
+    engineRef.current?.setOverlayOpen(
+      shopOpen || arcadeGame !== null || hudCustomizing || freeRoamTab !== null || chatOpen
+    );
+  }, [shopOpen, arcadeGame, hudCustomizing, freeRoamTab, chatOpen]);
 
   // Connect Socket.IO client
   useEffect(() => {
@@ -318,12 +351,16 @@ export default function App() {
           state.city,
           state.rides,
           state.race,
-          state.countdownRemaining
+          state.countdownRemaining,
+          state.challenges ?? []
         );
       } else {
         setShopOpen(false);
         setArcadeGame(null);
         setHudCustomizing(false);
+        setFreeRoamTab(null);
+        setChatOpen(false);
+        setIncomingChallenge(null);
         engineRef.current?.setModeMenu();
       }
     });
@@ -354,8 +391,8 @@ export default function App() {
       setTimeout(() => setDamageFlash(false), 180);
     });
 
-    socket.on('player:correct', (data: { x: number; y: number; z: number }) => {
-      engineRef.current?.reconcileServerPosition(data.x, data.y, data.z);
+    socket.on('player:correct', (data: { x: number; y: number; z: number; yaw?: number }) => {
+      engineRef.current?.reconcileServerPosition(data.x, data.y, data.z, data.yaw);
     });
 
     socket.on('player:hitconfirm', (data) => {
@@ -389,13 +426,57 @@ export default function App() {
       setTimeout(() => setUnlockToast(null), 2600);
     });
 
+    socket.on('social:state', (state: SocialStatePayload) => {
+      setSocialState(state);
+    });
+
+    socket.on('social:roomInvite', (inv: RoomInviteSnapshot) => {
+      sound.playChatPop();
+      setIncomingRoomInvite(inv);
+    });
+
+    socket.on('chat:message', (msg: ChatMessageSnapshot) => {
+      sound.playChatPop();
+      setChatMessages((prev) => [...prev.slice(-24), msg]);
+    });
+
+    socket.on('challenge:incoming', (inv: PendingChallengeInvite) => {
+      sound.playChatPop();
+      setIncomingChallenge(inv);
+    });
+
+    socket.on('challenge:declined', (data: { byName: string }) => {
+      setChallengeResultBanner(`${data.byName} declined your challenge.`);
+      setTimeout(() => setChallengeResultBanner(null), 2600);
+    });
+
+    socket.on('challenge:started', () => {
+      setIncomingChallenge(null);
+      setFreeRoamTab(null);
+      sound.playChallengeBell(true);
+    });
+
+    socket.on(
+      'challenge:ended',
+      (data: { winnerId: string | null; winnerName: string; rewardCoins: number; forfeit?: boolean }) => {
+        sound.playChallengeBell(data.winnerId === tokenRef.current);
+        setChallengeResultBanner(
+          data.winnerId
+            ? `${data.winnerName} won${data.forfeit ? ' (forfeit)' : ''}! +${data.rewardCoins} Coins`
+            : 'Challenge ended in a tie!'
+        );
+        setTimeout(() => setChallengeResultBanner(null), 3500);
+      }
+    );
+
     socket.on('connect', () => {
+      socket.emit('social:sync', { token: tokenRef.current, name: playerNameRef.current });
       // Auto-rejoin room if we had an active room state
       setRoomState((curr) => {
         if (curr?.code) {
           socket.emit('room:join', {
             code: curr.code,
-            name: playerName,
+            name: playerNameRef.current,
             token: tokenRef.current,
           });
         }
@@ -409,6 +490,14 @@ export default function App() {
     };
   }, []);
 
+  // Expire incoming challenge invite prompt automatically
+  useEffect(() => {
+    if (!incomingChallenge) return;
+    const ms = Math.max(0, incomingChallenge.expiresAt - Date.now());
+    const timer = window.setTimeout(() => setIncomingChallenge(null), ms + 120);
+    return () => window.clearTimeout(timer);
+  }, [incomingChallenge]);
+
   // Auto-join from URL ?room=CODE once on mount if present
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
@@ -419,19 +508,52 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Keyboard Tab scoreboard toggle
+  // Keyboard shortcuts (Tab scoreboard, M map, P players, T chat, Esc close)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const typing =
+        target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable);
+      if (typing) {
+        if (e.code === 'Escape') {
+          setChatOpen(false);
+        }
+        return;
+      }
+
       if (e.code === 'Tab' && screen === 'room' && roomState?.phase === 'playing') {
         e.preventDefault();
         setScoreboardOpen((o) => !o);
+      } else if (
+        screen === 'room' &&
+        roomState?.phase === 'playing' &&
+        roomState.settings.mode === 'freeroam' &&
+        !shopOpen &&
+        arcadeGame === null
+      ) {
+        if (e.code === 'KeyM') {
+          e.preventDefault();
+          setFreeRoamTab((t) => (t === 'map' ? null : 'map'));
+        } else if (e.code === 'KeyP') {
+          e.preventDefault();
+          setFreeRoamTab((t) => (t === 'players' ? null : 'players'));
+        } else if (e.code === 'KeyT') {
+          e.preventDefault();
+          setChatOpen(true);
+        } else if (e.code === 'Escape') {
+          setScoreboardOpen(false);
+          setFreeRoamTab(null);
+          setChatOpen(false);
+        }
       } else if (e.code === 'Escape') {
         setScoreboardOpen(false);
+        setFreeRoamTab(null);
+        setChatOpen(false);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [screen, roomState?.phase]);
+  }, [screen, roomState?.phase, roomState?.settings.mode, shopOpen, arcadeGame]);
 
   const startMusicOnUserAction = () => {
     sound.unlock();
@@ -512,6 +634,29 @@ export default function App() {
     );
   }, [playerName, handleJoinRoom, handleCreateRoom]);
 
+  const handlePlayFreeRoam = useCallback(() => {
+    startMusicOnUserAction();
+    const socket = socketRef.current;
+    if (!socket) return;
+    setConnecting(true);
+    setErrorMsg('');
+    socket.emit(
+      'room:quickFreeRoam',
+      { name: playerName, token: tokenRef.current },
+      (res: { ok: boolean; playerId?: string; room?: RoomStatePayload; error?: string }) => {
+        setConnecting(false);
+        if (res?.ok && res.room) {
+          setLocalPlayerId(res.playerId || tokenRef.current);
+          setRoomState(res.room);
+          setChatMessages([]);
+          setScreen('room');
+        } else {
+          setErrorMsg(res?.error || 'Could not enter Free Roam.');
+        }
+      }
+    );
+  }, [playerName, musicEnabled]);
+
   const handleStartPractice = () => {
     startMusicOnUserAction();
     setScreen('practice');
@@ -533,10 +678,27 @@ export default function App() {
     setShopOpen(false);
     setArcadeGame(null);
     setHudCustomizing(false);
+    setFreeRoamTab(null);
+    setChatOpen(false);
+    setIncomingChallenge(null);
+    setChatMessages([]);
     setKillFeed([]);
     setScreen('menu');
     engineRef.current?.setModeMenu();
   };
+
+  const emitAck = useCallback(<T extends { ok: boolean; error?: string }>(event: string, payload: unknown) => {
+    return new Promise<T>((resolve) => {
+      const sock = socketRef.current;
+      if (!sock) {
+        resolve({ ok: false, error: 'Not connected' } as T);
+        return;
+      }
+      sock.emit(event, payload, (res: T) => {
+        resolve(res ?? ({ ok: false, error: 'No response' } as T));
+      });
+    });
+  }, []);
 
   const handleCloseArcade = useCallback(() => {
     setArcadeGame(null);
@@ -661,6 +823,7 @@ export default function App() {
           connecting={connecting}
           onChangeName={handleNameChange}
           onChangeJoinCode={setJoinCodeInput}
+          onPlayFreeRoam={handlePlayFreeRoam}
           onPlayOnline={handlePlayOnline}
           onCreateRoom={() => handleCreateRoom(false)}
           onJoinRoom={() => handleJoinRoom()}
@@ -740,6 +903,94 @@ export default function App() {
         />
       )}
 
+      {/* Free Roam Overlay Hub (Map, Nearby Players, Challenges, Friends, Armory, Chat, Emotes) */}
+      {screen === 'room' && roomState?.phase === 'playing' && roomState.settings.mode === 'freeroam' && (
+        <FreeRoamPanel
+          roomCode={roomState.code}
+          players={roomState.players}
+          localPlayerId={localPlayerId}
+          hud={hud}
+          hudVisible={hudPrefs.hudVisible}
+          isTouchLayout={isTouchLayout}
+          activeTab={freeRoamTab}
+          chatOpen={chatOpen}
+          socialState={socialState}
+          chatMessages={chatMessages}
+          activeChallenge={
+            (roomState.challenges ?? []).find((c: ActiveChallengeSnapshot) =>
+              c.playerIds.includes(localPlayerId)
+            ) ?? null
+          }
+          incomingChallenge={incomingChallenge}
+          incomingRoomInvite={incomingRoomInvite}
+          challengeResultBanner={challengeResultBanner}
+          onChangeTab={setFreeRoamTab}
+          onChangeChatOpen={setChatOpen}
+          onTogglePvp={(enabled) => socketRef.current?.emit('freeroam:togglePvp', { enabled })}
+          onBuyOrEquipWeapon={(weapon) => emitAck('freeroam:buyWeapon', { weapon })}
+          onFastTravel={(activityId) => emitAck('freeroam:fastTravel', { activityId })}
+          onSetWaypoint={(x, z, label) => engineRef.current?.setWaypoint(x, z, label)}
+          onClearWaypoint={() => engineRef.current?.clearWaypoint()}
+          onSendChallenge={(targetId: string, type: ChallengeType, bestOf: ChallengeBestOf) =>
+            emitAck('challenge:send', { targetId, type, bestOf })
+          }
+          onRespondChallenge={(inviteId, accept) => {
+            setIncomingChallenge(null);
+            socketRef.current?.emit('challenge:respond', { inviteId, accept });
+          }}
+          onForfeitChallenge={() => socketRef.current?.emit('challenge:forfeit')}
+          onSendChat={(text) => emitAck('chat:send', { text })}
+          onTriggerEmote={(emoteId: QuickEmoteId) => socketRef.current?.emit('emote:trigger', { emoteId })}
+          onSendFriendRequest={(opts) => emitAck('social:friendRequest', { ...opts, token: tokenRef.current })}
+          onRespondFriendRequest={(fromId, accept) =>
+            socketRef.current?.emit('social:friendRespond', { fromId, accept, token: tokenRef.current })
+          }
+          onRemoveFriend={(targetId) => socketRef.current?.emit('social:friendRemove', { targetId })}
+          onInviteFriend={(targetId) => emitAck('social:inviteFriend', { targetId })}
+          onToggleMutePlayer={(targetId, isMuted) => socketRef.current?.emit('social:mute', { targetId, muted: isMuted })}
+          onToggleBlockPlayer={(targetId, blocked) => socketRef.current?.emit('social:block', { targetId, blocked })}
+          onReportPlayer={(targetId, reason) => emitAck('social:report', { targetId, reason })}
+          onAcceptRoomInvite={(code) => {
+            setIncomingRoomInvite(null);
+            setFreeRoamTab(null);
+            handleJoinRoom(code);
+          }}
+          onDismissRoomInvite={() => setIncomingRoomInvite(null)}
+        />
+      )}
+
+      {/* Friend Room Invite Toast (when outside active Free Roam) */}
+      {incomingRoomInvite &&
+        !(screen === 'room' && roomState?.phase === 'playing' && roomState.settings.mode === 'freeroam') && (
+          <div className="fixed top-20 right-3 z-40 pointer-events-auto w-72 rounded-xl bg-[#0B1220]/95 border-2 border-emerald-400 p-3 shadow-2xl space-y-2">
+            <div className="text-xs font-bold text-emerald-300">Friend Room Invite</div>
+            <p className="text-xs text-white">
+              <span className="font-bold text-amber-300">{incomingRoomInvite.fromName}</span> invited you to{' '}
+              <span className="font-bold">{incomingRoomInvite.modeName}</span> ({incomingRoomInvite.roomCode}).
+            </p>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  const code = incomingRoomInvite.roomCode;
+                  setIncomingRoomInvite(null);
+                  handleJoinRoom(code);
+                }}
+                className="flex-1 h-8 rounded-lg bg-emerald-400 hover:bg-emerald-300 text-slate-950 font-bold text-xs"
+              >
+                Join Room
+              </button>
+              <button
+                type="button"
+                onClick={() => setIncomingRoomInvite(null)}
+                className="h-8 px-3 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold text-xs"
+              >
+                Dismiss
+              </button>
+            </div>
+          </div>
+        )}
+
       {/* Unlock Toast */}
       {unlockToast && inActivePlay && (
         <div className="fixed top-20 left-1/2 -translate-x-1/2 z-30 px-4 py-2 rounded-xl bg-amber-400 text-slate-950 font-display font-bold text-sm shadow-xl pointer-events-none">
@@ -754,6 +1005,8 @@ export default function App() {
           isTouchLayout &&
           !shopOpen &&
           arcadeGame === null &&
+          freeRoamTab === null &&
+          !chatOpen &&
           (screen === 'practice' || screen === 'explore' || roomState?.phase === 'playing') &&
           hud.alive
         }

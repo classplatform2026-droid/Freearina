@@ -11,9 +11,11 @@ export interface PlayerVisualRefs {
   rightArm: THREE.Group;
   head: THREE.Group;
   nameplate: THREE.Sprite;
+  emoteSprite: THREE.Sprite;
   plungerHolder: THREE.Group;
   shadowPlane: THREE.Mesh;
   setLod: (detailVisible: boolean, nameplateVisible: boolean) => void;
+  setEmote: (badge: string | null, colorHex?: string) => void;
 }
 
 export function createPlayerModel(
@@ -125,6 +127,19 @@ export function createPlayerModel(
   nameplate.position.set(0, 2.25, 0);
   root.add(nameplate);
 
+  // Overhead Emote Bubble Sprite (reuses one CanvasTexture, zero per-frame allocations)
+  const emoteCanvas = document.createElement('canvas');
+  emoteCanvas.width = 160;
+  emoteCanvas.height = 72;
+  const emoteTex = new THREE.CanvasTexture(emoteCanvas);
+  emoteTex.colorSpace = THREE.SRGBColorSpace;
+  const emoteMat = new THREE.SpriteMaterial({ map: emoteTex, transparent: true, depthTest: false });
+  const emoteSprite = new THREE.Sprite(emoteMat);
+  emoteSprite.scale.set(1.25, 0.56, 1);
+  emoteSprite.position.set(0, 2.86, 0);
+  emoteSprite.visible = false;
+  root.add(emoteSprite);
+
   // Contact shadow
   const shadowPlane = new THREE.Mesh(
     new THREE.PlaneGeometry(1.4, 1.4),
@@ -137,6 +152,7 @@ export function createPlayerModel(
   const detailParts: THREE.Object3D[] = [belt, pack, cap, visor, gunMini];
   let lastDetail = true;
   let lastNameplate = true;
+  let lastEmoteKey = '';
 
   return {
     root,
@@ -147,6 +163,7 @@ export function createPlayerModel(
     rightArm,
     head,
     nameplate,
+    emoteSprite,
     plungerHolder,
     shadowPlane,
     setLod: (detailVisible: boolean, nameplateVisible: boolean) => {
@@ -160,6 +177,34 @@ export function createPlayerModel(
         lastNameplate = nameplateVisible;
         nameplate.visible = nameplateVisible;
       }
+    },
+    setEmote: (badge: string | null, emoteColor = '#FACC15') => {
+      if (!badge) {
+        if (emoteSprite.visible) {
+          emoteSprite.visible = false;
+          lastEmoteKey = '';
+        }
+        return;
+      }
+      emoteSprite.visible = true;
+      const key = `${badge}:${emoteColor}`;
+      if (lastEmoteKey === key) return;
+      lastEmoteKey = key;
+      const ctx = emoteCanvas.getContext('2d')!;
+      ctx.clearRect(0, 0, 160, 72);
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.9)';
+      ctx.beginPath();
+      ctx.roundRect(10, 6, 140, 56, 16);
+      ctx.fill();
+      ctx.strokeStyle = emoteColor;
+      ctx.lineWidth = 4;
+      ctx.stroke();
+      ctx.fillStyle = emoteColor;
+      ctx.font = '900 28px "Fredoka", "Plus Jakarta Sans", sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(badge, 80, 35);
+      emoteTex.needsUpdate = true;
     },
   };
 }
@@ -279,6 +324,60 @@ export function createWeaponViewModel(weaponId: WeaponId): THREE.Group {
     grip.position.set(0, -0.12, 0.05);
     grip.rotation.x = 0.22;
     group.add(grip);
+  } else if (weaponId === 'knife') {
+    const steelMat = new THREE.MeshStandardMaterial({ color: 0xe2e8f0, roughness: 0.2, metalness: 0.85 });
+    const darkMat = new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.55, metalness: 0.2 });
+    const accentMat = new THREE.MeshStandardMaterial({ color: 0xf97316, roughness: 0.35, metalness: 0.4 });
+
+    const handle = new THREE.Mesh(new THREE.CylinderGeometry(0.03, 0.035, 0.2, 8), darkMat);
+    handle.rotation.x = Math.PI * 0.42;
+    handle.position.set(0, -0.05, 0.02);
+    group.add(handle);
+
+    const guard = new THREE.Mesh(new THREE.BoxGeometry(0.11, 0.025, 0.04), accentMat);
+    guard.position.set(0, 0.02, -0.08);
+    guard.rotation.x = -0.22;
+    group.add(guard);
+
+    const blade = new THREE.Mesh(new THREE.BoxGeometry(0.018, 0.065, 0.36), steelMat);
+    blade.position.set(0, 0.08, -0.26);
+    blade.rotation.x = -0.18;
+    group.add(blade);
+
+    const tip = new THREE.Mesh(new THREE.ConeGeometry(0.032, 0.12, 4), steelMat);
+    tip.rotation.x = -Math.PI / 2 - 0.18;
+    tip.rotation.z = Math.PI / 4;
+    tip.position.set(0, 0.11, -0.49);
+    group.add(tip);
+  } else if (weaponId === 'boxing') {
+    const redGloveMat = new THREE.MeshStandardMaterial({ color: 0xef4444, roughness: 0.38, metalness: 0.08 });
+    const cuffMat = new THREE.MeshStandardMaterial({ color: 0xfacc15, roughness: 0.35, metalness: 0.25 });
+
+    // Right foreground boxing glove
+    const gloveR = new THREE.Mesh(new THREE.SphereGeometry(0.15, 12, 10), redGloveMat);
+    gloveR.scale.set(0.95, 0.88, 1.2);
+    gloveR.position.set(0.04, 0.02, -0.22);
+    group.add(gloveR);
+
+    const thumbR = new THREE.Mesh(new THREE.SphereGeometry(0.065, 8, 8), redGloveMat);
+    thumbR.position.set(-0.08, 0.04, -0.16);
+    group.add(thumbR);
+
+    const cuffR = new THREE.Mesh(new THREE.CylinderGeometry(0.09, 0.095, 0.12, 12), cuffMat);
+    cuffR.rotation.x = Math.PI / 2;
+    cuffR.position.set(0.04, -0.02, -0.03);
+    group.add(cuffR);
+
+    // Left guard boxing glove tucked across
+    const gloveL = new THREE.Mesh(new THREE.SphereGeometry(0.145, 12, 10), redGloveMat);
+    gloveL.scale.set(0.95, 0.88, 1.18);
+    gloveL.position.set(-0.46, 0.0, -0.28);
+    group.add(gloveL);
+
+    const cuffL = new THREE.Mesh(new THREE.CylinderGeometry(0.085, 0.09, 0.11, 12), cuffMat);
+    cuffL.rotation.x = Math.PI / 2;
+    cuffL.position.set(-0.46, -0.03, -0.09);
+    group.add(cuffL);
   } else {
     // Mega Slipper!
     const shape = new THREE.Shape();

@@ -62,19 +62,42 @@ import {
   createInitialRaceState,
   queryTrackSurface,
   resolveKartPairCollision,
+  BOXING_RING_CENTER,
+  CHALLENGE_SPAWNS,
+  CHALLENGE_TYPES,
+  FREE_ROAM_ACTIVITIES,
+  FREE_ROAM_WEAPON_CATALOG,
+  QUICK_EMOTES,
+  SKATE_RACE_CHECKPOINTS,
+  TARGET_SHOOT_LAYOUT,
+  WEAPON_SHOP_POS,
+  getFreeRoamZoneInfo,
+  isMeleeWeapon,
 } from './src/shared/gameConfig.ts';
 import type {
+  ActiveChallengeSnapshot,
   ArcadeGameId,
+  ChallengeBestOf,
+  ChallengePhase,
+  ChallengeType,
+  ChatMessageSnapshot,
   CityFeaturesStateSnapshot,
+  FriendEntrySnapshot,
+  FriendRequestSnapshot,
   GameMode,
   MatchPhase,
   ParkStateSnapshot,
+  PendingChallengeInvite,
+  PlayerProfileStats,
   PlayerSnapshot,
+  QuickEmoteId,
   RacePlayerProgress,
   RaceStateSnapshot,
   RidesStateSnapshot,
+  RoomInviteSnapshot,
   RoomSettings,
   RoomStatePayload,
+  SocialStatePayload,
   WeaponId,
 } from './src/shared/gameConfig.ts';
 import { checkWorldHitPoint, resolveStaticOverlap } from './src/shared/worldCollision.ts';
@@ -97,6 +120,10 @@ interface ServerPlayer extends PlayerSnapshot {
   lastAttackWeapon: WeaponId | 'trap' | null;
   spawnProtectedUntil: number;
   disconnectedAt: number | null;
+  pvpEnabled: boolean;
+  activeChallengeId: string | null;
+  friendCode: string;
+  emote: { id: QuickEmoteId; until: number } | null;
 }
 
 interface ServerProjectile {
@@ -112,6 +139,66 @@ interface ServerProjectile {
   gravity: number;
   createdAt: number;
   expiresAt: number;
+}
+
+interface ChallengeReturnState {
+  x: number;
+  y: number;
+  z: number;
+  yaw: number;
+  weapon: WeaponId;
+  unlockedWeapons: WeaponId[];
+  pvpEnabled: boolean;
+}
+
+interface ServerChallengeSession {
+  id: string;
+  type: ChallengeType;
+  bestOf: ChallengeBestOf;
+  round: number;
+  maxRounds: number;
+  phase: ChallengePhase;
+  phaseTimer: number;
+  playerIds: [string, string];
+  playerNames: [string, string];
+  scores: [number, number];
+  roundScores: [number, number];
+  winnerId: string | null;
+  activeTargetIndices: number[];
+  targetCycleTimer: number;
+  skateProgress: [number, number];
+  kartProgress: [number, number];
+  kartCheckpointsPassed: [number, number];
+  kartPrevS: [number, number];
+  kartIds: [string, string] | null;
+  returnStates: Record<string, ChallengeReturnState>;
+  createdAt: number;
+}
+
+interface SocialProfile {
+  token: string;
+  name: string;
+  friendCode: string;
+  stats: PlayerProfileStats;
+  coins: number;
+  unlockedWeapons: WeaponId[];
+  friends: Set<string>;
+  requestsIn: Set<string>;
+  muted: Set<string>;
+  blocked: Set<string>;
+  activeSocketId: string | null;
+  roomCode: string | null;
+  lastChatAt: number;
+  lastReportAt: number;
+}
+
+interface PlayerReportRecord {
+  id: string;
+  reporterId: string;
+  targetId: string;
+  reason: string;
+  roomCode: string;
+  createdAt: number;
 }
 
 interface ServerRoom {
@@ -136,11 +223,17 @@ interface ServerRoom {
   winnerTeam?: 0 | 1;
   lastTickAt: number;
   autoStartTriggered: boolean;
+  challenges: Map<string, ServerChallengeSession>;
+  pendingChallenges: Map<string, PendingChallengeInvite>;
 }
 
 const rooms = new Map<string, ServerRoom>();
 const socketToPlayer = new Map<string, { roomCode: string; playerId: string }>();
 const coasterHitCooldowns = new Map<string, number>();
+
+const socialProfiles = new Map<string, SocialProfile>();
+const friendCodeToToken = new Map<string, string>();
+const playerReports: PlayerReportRecord[] = [];
 
 function generateRoomCode(): string {
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -161,6 +254,64 @@ function sanitizeName(raw: unknown): string {
   return cleaned || 'Brawler';
 }
 
+function makeFriendCode(token: string): string {
+  let hash = 2166136261;
+  for (let i = 0; i < token.length; i++) {
+    hash ^= token.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  let code = '';
+  let n = hash >>> 0;
+  for (let i = 0; i < 6; i++) {
+    code += alphabet[n % alphabet.length];
+    n = Math.floor(n / alphabet.length) + (i + 3) * 131;
+  }
+  return code;
+}
+
+function getOrCreateSocialProfile(token: string, name: string): SocialProfile {
+  let profile = socialProfiles.get(token);
+  if (!profile) {
+    let friendCode = makeFriendCode(token);
+    while (friendCodeToToken.has(friendCode) && friendCodeToToken.get(friendCode) !== token) {
+      friendCode = makeFriendCode(`${token}-${Math.random()}`);
+    }
+    friendCodeToToken.set(friendCode, token);
+    profile = {
+      token,
+      name,
+      friendCode,
+      stats: {
+        kills: 0,
+        deaths: 0,
+        challengeWins: 0,
+        challengeLosses: 0,
+        racesWon: 0,
+      },
+      coins: 100,
+      unlockedWeapons: ['banana', 'water'],
+      friends: new Set<string>(),
+      requestsIn: new Set<string>(),
+      muted: new Set<string>(),
+      blocked: new Set<string>(),
+      activeSocketId: null,
+      roomCode: null,
+      lastChatAt: 0,
+      lastReportAt: 0,
+    };
+    socialProfiles.set(token, profile);
+  } else {
+    profile.name = name;
+  }
+  return profile;
+}
+
+function sanitizeChatText(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  return raw.replace(/[\u0000-\u001F\u007F<>]/g, '').trim().slice(0, 140);
+}
+
 function createInitialAmmo(): Record<WeaponId, number> {
   return {
     banana: WEAPONS.banana.maxAmmo,
@@ -168,12 +319,23 @@ function createInitialAmmo(): Record<WeaponId, number> {
     rocket: WEAPONS.rocket.maxAmmo,
     plunger: WEAPONS.plunger.maxAmmo,
     slipper: WEAPONS.slipper.maxAmmo,
+    knife: WEAPONS.knife.maxAmmo,
+    boxing: WEAPONS.boxing.maxAmmo,
   };
 }
 
-function getUnlockedWeapons(settings: RoomSettings, kills = 0): WeaponId[] {
+function getUnlockedWeapons(settings: RoomSettings, kills = 0, profile?: SocialProfile): WeaponId[] {
   if (settings.mode === 'slipper') {
     return ['slipper'];
+  }
+  if (settings.mode === 'freeroam') {
+    const base: WeaponId[] = profile?.unlockedWeapons?.length ? [...profile.unlockedWeapons] : ['banana', 'water'];
+    if (settings.allWeaponsUnlocked) {
+      for (const w of ['banana', 'water', 'rocket', 'plunger'] as WeaponId[]) {
+        if (!base.includes(w)) base.push(w);
+      }
+    }
+    return base;
   }
   if (settings.allWeaponsUnlocked) {
     return ['banana', 'water', 'rocket', 'plunger'];
@@ -192,6 +354,7 @@ function getSpawnForPlayer(room: ServerRoom, team: 0 | 1, indexHint: number) {
 
 function resetPlayerForMatch(player: ServerPlayer, room: ServerRoom, idx: number) {
   const spawn = getSpawnForPlayer(room, player.team, idx);
+  const profile = socialProfiles.get(player.token);
   player.alive = true;
   player.health = 100;
   player.maxHealth = 100;
@@ -216,8 +379,14 @@ function resetPlayerForMatch(player: ServerPlayer, room: ServerRoom, idx: number
   player.lastAttackWeapon = null;
   player.spawnProtectedUntil = Date.now() + 2000;
   player.ammo = createInitialAmmo();
-  player.coins = 100;
-  player.unlockedWeapons = getUnlockedWeapons(room.settings, 0);
+  player.activeChallengeId = null;
+  if (room.settings.mode === 'freeroam' && profile) {
+    player.coins = profile.coins;
+    player.unlockedWeapons = getUnlockedWeapons(room.settings, 0, profile);
+  } else {
+    player.coins = 100;
+    player.unlockedWeapons = getUnlockedWeapons(room.settings, 0);
+  }
   player.weapon = room.settings.mode === 'slipper' ? 'slipper' : 'banana';
 }
 
@@ -246,9 +415,35 @@ function respawnPlayer(player: ServerPlayer, room: ServerRoom) {
   }
 }
 
+function serializeChallenge(c: ServerChallengeSession): ActiveChallengeSnapshot {
+  return {
+    id: c.id,
+    type: c.type,
+    bestOf: c.bestOf,
+    round: c.round,
+    maxRounds: c.maxRounds,
+    phase: c.phase,
+    phaseTimer: Number(c.phaseTimer.toFixed(2)),
+    playerIds: [c.playerIds[0], c.playerIds[1]],
+    playerNames: [c.playerNames[0], c.playerNames[1]],
+    scores: [c.scores[0], c.scores[1]],
+    roundScores: [c.roundScores[0], c.roundScores[1]],
+    winnerId: c.winnerId,
+    activeTargetIndices: [...c.activeTargetIndices],
+    skateProgress: [c.skateProgress[0], c.skateProgress[1]],
+    kartProgress: [c.kartProgress[0], c.kartProgress[1]],
+    kartIds: c.kartIds ? [c.kartIds[0], c.kartIds[1]] : null,
+  };
+}
+
 function serializeRoom(room: ServerRoom): RoomStatePayload {
+  const now = Date.now();
   const players: PlayerSnapshot[] = [];
   for (const p of room.players.values()) {
+    const profile = socialProfiles.get(p.token);
+    if (p.emote && now > p.emote.until) {
+      p.emote = null;
+    }
     players.push({
       id: p.id,
       name: p.name,
@@ -277,7 +472,16 @@ function serializeRoom(room: ServerRoom): RoomStatePayload {
       respawnAt: p.respawnAt,
       coins: p.coins,
       kartColorId: p.kartColorId,
+      pvpEnabled: p.pvpEnabled,
+      activeChallengeId: p.activeChallengeId,
+      friendCode: p.friendCode,
+      profileStats: profile?.stats,
+      emote: p.emote,
     });
+  }
+  const challenges: ActiveChallengeSnapshot[] = [];
+  for (const ch of room.challenges.values()) {
+    challenges.push(serializeChallenge(ch));
   }
   return {
     code: room.code,
@@ -285,7 +489,7 @@ function serializeRoom(room: ServerRoom): RoomStatePayload {
     phase: room.phase,
     settings: room.settings,
     countdownRemaining: room.countdownRemaining,
-    timeRemaining: Math.ceil(room.timeRemaining),
+    timeRemaining: room.settings.mode === 'freeroam' ? 0 : Math.ceil(room.timeRemaining),
     players,
     teamScores: room.teamScores,
     winnerId: room.winnerId,
@@ -295,7 +499,8 @@ function serializeRoom(room: ServerRoom): RoomStatePayload {
     city: room.city,
     rides: room.rides,
     race: room.race,
-    serverTime: Date.now(),
+    challenges,
+    serverTime: now,
   };
 }
 
@@ -441,6 +646,602 @@ async function startServer() {
     pingTimeout: 10000,
   });
 
+  function syncPlayerProfile(player: ServerPlayer, room: ServerRoom) {
+    const profile = socialProfiles.get(player.token);
+    if (!profile) return;
+    profile.name = player.name;
+    if (room.settings.mode === 'freeroam') {
+      profile.coins = player.coins;
+      profile.unlockedWeapons = [...player.unlockedWeapons];
+    }
+  }
+
+  function emitSocialState(token: string) {
+    const profile = socialProfiles.get(token);
+    if (!profile || !profile.activeSocketId) return;
+
+    const friends: FriendEntrySnapshot[] = [];
+    for (const friendToken of profile.friends) {
+      const fp = socialProfiles.get(friendToken);
+      if (!fp) continue;
+      friends.push({
+        id: fp.token,
+        name: fp.name,
+        friendCode: fp.friendCode,
+        online: Boolean(fp.activeSocketId),
+        roomCode: fp.roomCode,
+        stats: { ...fp.stats },
+      });
+    }
+
+    const incomingRequests: FriendRequestSnapshot[] = [];
+    for (const reqToken of profile.requestsIn) {
+      const rp = socialProfiles.get(reqToken);
+      if (!rp) continue;
+      incomingRequests.push({
+        fromId: rp.token,
+        fromName: rp.name,
+        fromCode: rp.friendCode,
+        createdAt: Date.now(),
+      });
+    }
+
+    const payload: SocialStatePayload = {
+      friendCode: profile.friendCode,
+      friends,
+      incomingRequests,
+      mutedIds: Array.from(profile.muted),
+      blockedIds: Array.from(profile.blocked),
+      myStats: { ...profile.stats },
+    };
+    io.to(profile.activeSocketId).emit('social:state', payload);
+  }
+
+  function canDamageInFreeRoam(room: ServerRoom, attacker: ServerPlayer | null, victim: ServerPlayer): boolean {
+    if (room.settings.mode !== 'freeroam') return true;
+    if (attacker && attacker.id === victim.id) return true;
+
+    const victimCh = victim.activeChallengeId ? room.challenges.get(victim.activeChallengeId) : null;
+    const attackerCh = attacker?.activeChallengeId ? room.challenges.get(attacker.activeChallengeId) : null;
+
+    if (victimCh || attackerCh) {
+      if (!attacker || !victimCh || !attackerCh || victimCh.id !== attackerCh.id) {
+        return false;
+      }
+      if (victimCh.phase !== 'active') return false;
+      return victimCh.type === 'gunfight' || victimCh.type === 'knife' || victimCh.type === 'boxing';
+    }
+
+    if (!attacker) return true;
+    const vZone = getFreeRoamZoneInfo(victim.x, victim.z);
+    const aZone = getFreeRoamZoneInfo(attacker.x, attacker.z);
+    if (vZone.kind === 'safe' || aZone.kind === 'safe') {
+      return false;
+    }
+    if (!attacker.pvpEnabled || !victim.pvpEnabled) {
+      return false;
+    }
+    return true;
+  }
+
+  function releaseChallengeVehicles(room: ServerRoom, ch: ServerChallengeSession) {
+    if (ch.kartIds) {
+      for (const kid of ch.kartIds) {
+        const kart = room.race.karts.find((k) => k.id === kid);
+        if (kart && ch.playerIds.includes(kart.driverId || '')) {
+          kart.driverId = null;
+          kart.driverName = null;
+          kart.speed = 0;
+          kart.vx = 0;
+          kart.vz = 0;
+          kart.drifting = false;
+          kart.boosting = false;
+          kart.x = kart.parkedX;
+          kart.y = kart.parkedY;
+          kart.z = kart.parkedZ;
+          kart.yaw = kart.parkedYaw;
+        }
+      }
+    }
+    for (const board of room.city.skateboards) {
+      if (board.riderId && ch.playerIds.includes(board.riderId)) {
+        board.riderId = null;
+        board.trickPitch = 0;
+        board.trickRoll = 0;
+        board.x = board.homeX;
+        board.y = board.id === 'board-3' || board.id === 'board-4' ? 0.06 : 0.14;
+        board.z = board.homeZ;
+      }
+    }
+  }
+
+  function setupChallengeRound(room: ServerRoom, ch: ServerChallengeSession) {
+    releaseChallengeVehicles(room, ch);
+    const now = Date.now();
+    ch.roundScores = [0, 0];
+    ch.skateProgress = [0, 0];
+    ch.kartProgress = [0, 0];
+    ch.kartCheckpointsPassed = [0, 0];
+    ch.kartPrevS = [0, 0];
+
+    if (ch.type === 'target_shoot') {
+      const a = Math.floor(Math.random() * TARGET_SHOOT_LAYOUT.length);
+      let b = Math.floor(Math.random() * TARGET_SHOOT_LAYOUT.length);
+      if (b === a) b = (a + 2) % TARGET_SHOOT_LAYOUT.length;
+      ch.activeTargetIndices = [a, b];
+      ch.targetCycleTimer = 2.6;
+    } else {
+      ch.activeTargetIndices = [];
+    }
+
+    let kartPair: [string, string] | null = null;
+    if (ch.type === 'kart_race') {
+      const freeKarts = room.race.karts.filter((k) => !k.driverId);
+      if (freeKarts.length >= 2) {
+        kartPair = [freeKarts[0].id, freeKarts[1].id];
+      } else if (room.race.karts.length >= 2) {
+        kartPair = [room.race.karts[0].id, room.race.karts[1].id];
+      }
+      ch.kartIds = kartPair;
+    } else {
+      ch.kartIds = null;
+    }
+
+    for (let i = 0; i < 2; i++) {
+      const pid = ch.playerIds[i];
+      const p = room.players.get(pid);
+      if (!p) continue;
+      releasePlayerParkClaims(room, p);
+
+      p.alive = true;
+      p.maxHealth = ch.type === 'boxing' ? 120 : 100;
+      p.health = p.maxHealth;
+      p.vx = 0;
+      p.vy = 0;
+      p.vz = 0;
+      p.stuckPlungers = 0;
+      p.soakedUntil = 0;
+      p.respawnAt = 0;
+      p.reloadingUntil = 0;
+      p.lastAttackerId = null;
+      p.lastAttackedAt = 0;
+      p.spawnProtectedUntil = now + 500;
+      p.ammo = createInitialAmmo();
+
+      if (ch.type === 'gunfight') {
+        const ret = ch.returnStates[pid];
+        p.unlockedWeapons = ret?.unlockedWeapons?.length ? [...ret.unlockedWeapons] : ['banana', 'water'];
+        if (!p.unlockedWeapons.includes('banana')) p.unlockedWeapons.unshift('banana');
+        p.weapon = p.unlockedWeapons.includes(p.weapon) ? p.weapon : p.unlockedWeapons[0];
+        const sp = CHALLENGE_SPAWNS.gunfight[i];
+        p.x = sp.x;
+        p.y = sp.y;
+        p.z = sp.z;
+        p.yaw = sp.yaw;
+      } else if (ch.type === 'knife') {
+        p.unlockedWeapons = ['knife'];
+        p.weapon = 'knife';
+        const sp = CHALLENGE_SPAWNS.ring[i];
+        p.x = sp.x;
+        p.y = sp.y;
+        p.z = sp.z;
+        p.yaw = sp.yaw;
+      } else if (ch.type === 'boxing') {
+        p.unlockedWeapons = ['boxing'];
+        p.weapon = 'boxing';
+        const sp = CHALLENGE_SPAWNS.ring[i];
+        p.x = sp.x;
+        p.y = sp.y;
+        p.z = sp.z;
+        p.yaw = sp.yaw;
+      } else if (ch.type === 'target_shoot') {
+        p.unlockedWeapons = ['banana', 'water'];
+        p.weapon = 'banana';
+        const sp = CHALLENGE_SPAWNS.target_shoot[i];
+        p.x = sp.x;
+        p.y = sp.y;
+        p.z = sp.z;
+        p.yaw = sp.yaw;
+      } else if (ch.type === 'skateboard_race') {
+        const sp = CHALLENGE_SPAWNS.skateboard_race[i];
+        p.x = sp.x;
+        p.y = sp.y;
+        p.z = sp.z;
+        p.yaw = sp.yaw;
+        const board = room.city.skateboards.find((b) => !b.riderId) ?? room.city.skateboards[i];
+        if (board) {
+          board.riderId = p.id;
+          board.x = sp.x;
+          board.y = sp.y;
+          board.z = sp.z;
+          board.yaw = sp.yaw;
+          board.trickPitch = 0;
+          board.trickRoll = 0;
+        }
+      } else if (ch.type === 'kart_race' && kartPair) {
+        const grid = STARTING_GRID_SLOTS[i];
+        const kart = room.race.karts.find((k) => k.id === kartPair![i]);
+        if (kart && grid) {
+          kart.driverId = p.id;
+          kart.driverName = p.name;
+          kart.x = grid.x;
+          kart.y = grid.y;
+          kart.z = grid.z;
+          kart.yaw = grid.yaw;
+          kart.pitch = 0;
+          kart.roll = 0;
+          kart.speed = 0;
+          kart.vx = 0;
+          kart.vz = 0;
+          kart.boostFuel = 100;
+          p.x = grid.x;
+          p.y = grid.y + 0.15;
+          p.z = grid.z;
+          p.yaw = grid.yaw;
+        }
+      }
+      io.to(p.socketId).emit('player:correct', { x: p.x, y: p.y, z: p.z, yaw: p.yaw });
+    }
+  }
+
+  function startChallengeSession(
+    room: ServerRoom,
+    p0: ServerPlayer,
+    p1: ServerPlayer,
+    type: ChallengeType,
+    bestOf: ChallengeBestOf
+  ): ServerChallengeSession | null {
+    if (p0.activeChallengeId || p1.activeChallengeId) return null;
+    if (!p0.connected || !p1.connected) return null;
+
+    releasePlayerParkClaims(room, p0);
+    releasePlayerParkClaims(room, p1);
+
+    const id = `ch-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
+    const supportsBo = CHALLENGE_TYPES[type].supportsBestOf;
+    const effectiveBo: ChallengeBestOf = supportsBo ? bestOf : 1;
+
+    const ch: ServerChallengeSession = {
+      id,
+      type,
+      bestOf: effectiveBo,
+      round: 1,
+      maxRounds: effectiveBo,
+      phase: 'countdown',
+      phaseTimer: 3.0,
+      playerIds: [p0.id, p1.id],
+      playerNames: [p0.name, p1.name],
+      scores: [0, 0],
+      roundScores: [0, 0],
+      winnerId: null,
+      activeTargetIndices: [],
+      targetCycleTimer: 2.5,
+      skateProgress: [0, 0],
+      kartProgress: [0, 0],
+      kartCheckpointsPassed: [0, 0],
+      kartPrevS: [0, 0],
+      kartIds: null,
+      returnStates: {
+        [p0.id]: {
+          x: p0.x,
+          y: p0.y,
+          z: p0.z,
+          yaw: p0.yaw,
+          weapon: p0.weapon,
+          unlockedWeapons: [...p0.unlockedWeapons],
+          pvpEnabled: p0.pvpEnabled,
+        },
+        [p1.id]: {
+          x: p1.x,
+          y: p1.y,
+          z: p1.z,
+          yaw: p1.yaw,
+          weapon: p1.weapon,
+          unlockedWeapons: [...p1.unlockedWeapons],
+          pvpEnabled: p1.pvpEnabled,
+        },
+      },
+      createdAt: Date.now(),
+    };
+
+    p0.activeChallengeId = id;
+    p1.activeChallengeId = id;
+    room.challenges.set(id, ch);
+    setupChallengeRound(room, ch);
+
+    const snap = serializeChallenge(ch);
+    io.to(room.code).emit('challenge:started', snap);
+    io.to(room.code).emit('room:state', serializeRoom(room));
+    return ch;
+  }
+
+  function finishChallengeSession(
+    room: ServerRoom,
+    ch: ServerChallengeSession,
+    winnerId: string | null,
+    forfeit = false
+  ) {
+    if (ch.phase === 'finished') return;
+    ch.phase = 'finished';
+    ch.phaseTimer = 3.2;
+    ch.winnerId = winnerId;
+
+    const winner = winnerId ? room.players.get(winnerId) : null;
+    const loserId = ch.playerIds.find((id) => id !== winnerId) ?? null;
+    const loser = loserId ? room.players.get(loserId) : null;
+
+    const rewardCoins = ch.bestOf >= 5 ? 55 : ch.bestOf === 3 ? 40 : 30;
+    if (winner) {
+      winner.coins += rewardCoins;
+      syncPlayerProfile(winner, room);
+      const wp = socialProfiles.get(winner.token);
+      if (wp) {
+        wp.stats.challengeWins += 1;
+        if (ch.type === 'kart_race' || ch.type === 'skateboard_race') {
+          wp.stats.racesWon += 1;
+        }
+        emitSocialState(winner.token);
+      }
+    }
+    if (loser) {
+      loser.coins += 10;
+      syncPlayerProfile(loser, room);
+      const lp = socialProfiles.get(loser.token);
+      if (lp) {
+        lp.stats.challengeLosses += 1;
+        emitSocialState(loser.token);
+      }
+    }
+
+    io.to(room.code).emit('challenge:ended', {
+      challenge: serializeChallenge(ch),
+      winnerId,
+      winnerName: winner?.name ?? '',
+      rewardCoins: winner ? rewardCoins : 0,
+      forfeit,
+    });
+    io.to(room.code).emit('room:state', serializeRoom(room));
+  }
+
+  function completeChallengeRound(room: ServerRoom, ch: ServerChallengeSession, roundWinnerId: string | null) {
+    if (ch.phase !== 'active') return;
+    if (roundWinnerId === ch.playerIds[0]) {
+      ch.scores[0] += 1;
+    } else if (roundWinnerId === ch.playerIds[1]) {
+      ch.scores[1] += 1;
+    }
+    const winsNeeded = Math.ceil(ch.bestOf / 2);
+    if (ch.scores[0] >= winsNeeded) {
+      finishChallengeSession(room, ch, ch.playerIds[0]);
+      return;
+    }
+    if (ch.scores[1] >= winsNeeded) {
+      finishChallengeSession(room, ch, ch.playerIds[1]);
+      return;
+    }
+    if (ch.round >= ch.maxRounds) {
+      const wId =
+        ch.scores[0] > ch.scores[1]
+          ? ch.playerIds[0]
+          : ch.scores[1] > ch.scores[0]
+            ? ch.playerIds[1]
+            : roundWinnerId;
+      finishChallengeSession(room, ch, wId);
+      return;
+    }
+    ch.phase = 'round_end';
+    ch.phaseTimer = 1.6;
+    io.to(room.code).emit('room:state', serializeRoom(room));
+  }
+
+  function cleanupFinishedChallenge(room: ServerRoom, ch: ServerChallengeSession) {
+    releaseChallengeVehicles(room, ch);
+    for (const pid of ch.playerIds) {
+      const p = room.players.get(pid);
+      if (!p) continue;
+      p.activeChallengeId = null;
+      p.alive = true;
+      p.maxHealth = 100;
+      p.health = 100;
+      p.vx = 0;
+      p.vy = 0;
+      p.vz = 0;
+      p.stuckPlungers = 0;
+      p.soakedUntil = 0;
+      p.respawnAt = 0;
+      p.ammo = createInitialAmmo();
+      const ret = ch.returnStates[pid];
+      if (ret) {
+        p.x = ret.x;
+        p.y = ret.y;
+        p.z = ret.z;
+        p.yaw = ret.yaw;
+        p.pvpEnabled = ret.pvpEnabled;
+        p.unlockedWeapons = [...ret.unlockedWeapons];
+        p.weapon = p.unlockedWeapons.includes(ret.weapon) ? ret.weapon : p.unlockedWeapons[0] || 'banana';
+      }
+      if (p.connected) {
+        io.to(p.socketId).emit('player:correct', { x: p.x, y: p.y, z: p.z, yaw: p.yaw });
+      }
+    }
+    room.challenges.delete(ch.id);
+    io.to(room.code).emit('room:state', serializeRoom(room));
+  }
+
+  function forfeitChallengeForPlayer(room: ServerRoom, playerId: string) {
+    for (const ch of room.challenges.values()) {
+      if (!ch.playerIds.includes(playerId)) continue;
+      const otherId = ch.playerIds.find((id) => id !== playerId) ?? null;
+      if (ch.phase !== 'finished') {
+        finishChallengeSession(room, ch, otherId, true);
+      }
+      ch.phaseTimer = Math.min(ch.phaseTimer, 0.8);
+    }
+    for (const [invId, inv] of room.pendingChallenges.entries()) {
+      if (inv.fromId === playerId || inv.toId === playerId) {
+        room.pendingChallenges.delete(invId);
+      }
+    }
+  }
+
+  function stepChallenges(room: ServerRoom, dt: number) {
+    const now = Date.now();
+    for (const [invId, inv] of room.pendingChallenges.entries()) {
+      if (now >= inv.expiresAt) {
+        room.pendingChallenges.delete(invId);
+      }
+    }
+
+    for (const ch of Array.from(room.challenges.values())) {
+      ch.phaseTimer -= dt;
+      if (ch.phase === 'countdown') {
+        // Keep participants anchored at round spawns until countdown hits 0
+        for (let i = 0; i < 2; i++) {
+          const p = room.players.get(ch.playerIds[i]);
+          if (!p) continue;
+          if (ch.type === 'gunfight') {
+            const sp = CHALLENGE_SPAWNS.gunfight[i];
+            p.x = sp.x;
+            p.y = sp.y;
+            p.z = sp.z;
+          } else if (ch.type === 'knife' || ch.type === 'boxing') {
+            const sp = CHALLENGE_SPAWNS.ring[i];
+            p.x = sp.x;
+            p.y = sp.y;
+            p.z = sp.z;
+          } else if (ch.type === 'target_shoot') {
+            const sp = CHALLENGE_SPAWNS.target_shoot[i];
+            p.x = sp.x;
+            p.y = sp.y;
+            p.z = sp.z;
+          } else if (ch.type === 'skateboard_race') {
+            const sp = CHALLENGE_SPAWNS.skateboard_race[i];
+            p.x = sp.x;
+            p.y = sp.y;
+            p.z = sp.z;
+          } else if (ch.type === 'kart_race' && ch.kartIds) {
+            const grid = STARTING_GRID_SLOTS[i];
+            const kart = room.race.karts.find((k) => k.id === ch.kartIds![i]);
+            if (kart && grid) {
+              kart.x = grid.x;
+              kart.y = grid.y;
+              kart.z = grid.z;
+              kart.yaw = grid.yaw;
+              kart.speed = 0;
+              p.x = grid.x;
+              p.y = grid.y + 0.15;
+              p.z = grid.z;
+            }
+          }
+        }
+        if (ch.phaseTimer <= 0) {
+          ch.phase = 'active';
+          ch.phaseTimer =
+            ch.type === 'target_shoot'
+              ? 25
+              : ch.type === 'kart_race' || ch.type === 'skateboard_race'
+                ? 120
+                : 60;
+        }
+      } else if (ch.phase === 'active') {
+        if (ch.type === 'target_shoot') {
+          ch.targetCycleTimer -= dt;
+          if (ch.targetCycleTimer <= 0 || ch.activeTargetIndices.length === 0) {
+            const a = Math.floor(Math.random() * TARGET_SHOOT_LAYOUT.length);
+            let b = Math.floor(Math.random() * TARGET_SHOOT_LAYOUT.length);
+            if (b === a) b = (a + 1) % TARGET_SHOOT_LAYOUT.length;
+            ch.activeTargetIndices = [a, b];
+            ch.targetCycleTimer = 2.5;
+          }
+          if (ch.phaseTimer <= 0) {
+            const rWin =
+              ch.roundScores[0] > ch.roundScores[1]
+                ? ch.playerIds[0]
+                : ch.roundScores[1] > ch.roundScores[0]
+                  ? ch.playerIds[1]
+                  : null;
+            completeChallengeRound(room, ch, rWin);
+          }
+        } else if (ch.type === 'skateboard_race') {
+          for (let i = 0; i < 2; i++) {
+            const p = room.players.get(ch.playerIds[i]);
+            if (!p) continue;
+            const nextIdx = ch.skateProgress[i];
+            const cp = SKATE_RACE_CHECKPOINTS[nextIdx];
+            if (cp && Math.hypot(p.x - cp.x, p.z - cp.z) <= cp.radius + 1.8) {
+              ch.skateProgress[i] += 1;
+              if (ch.skateProgress[i] >= SKATE_RACE_CHECKPOINTS.length) {
+                ch.scores[i] = 1;
+                finishChallengeSession(room, ch, p.id);
+                break;
+              }
+            }
+          }
+          if (ch.phase === 'active' && ch.phaseTimer <= 0) {
+            const wId =
+              ch.skateProgress[0] >= ch.skateProgress[1] ? ch.playerIds[0] : ch.playerIds[1];
+            finishChallengeSession(room, ch, wId);
+          }
+        } else if (ch.type === 'kart_race' && ch.kartIds) {
+          for (let i = 0; i < 2; i++) {
+            const p = room.players.get(ch.playerIds[i]);
+            const kart = room.race.karts.find((k) => k.id === ch.kartIds![i]);
+            if (!p || !kart) continue;
+            const cpIdx = ch.kartCheckpointsPassed[i] % KART_CHECKPOINT_COUNT;
+            const cp = TRACK_CHECKPOINTS[cpIdx];
+            if (cp && Math.hypot(kart.x - cp.x, kart.z - cp.z) <= cp.radius + 5.0) {
+              ch.kartCheckpointsPassed[i] += 1;
+            }
+            const surf = queryTrackSurface(kart.x, kart.y, kart.z, -1);
+            const currS = surf.sample.s;
+            const nearFinish = Math.hypot(kart.x - TRACK_SAMPLES[0].x, kart.z - TRACK_SAMPLES[0].z) <= 15;
+            const wrapped = (ch.kartPrevS[i] >= 0.8 && currS <= 0.2) || nearFinish;
+            ch.kartProgress[i] = ch.kartCheckpointsPassed[i] === 0 && currS > 0.75 ? 0 : currS;
+            if (ch.kartCheckpointsPassed[i] >= KART_CHECKPOINT_COUNT && wrapped) {
+              ch.kartProgress[i] = 1;
+              ch.scores[i] = 1;
+              finishChallengeSession(room, ch, p.id);
+              break;
+            }
+            ch.kartPrevS[i] = currS;
+          }
+          if (ch.phase === 'active' && ch.phaseTimer <= 0) {
+            const wId =
+              ch.kartCheckpointsPassed[0] !== ch.kartCheckpointsPassed[1]
+                ? ch.kartCheckpointsPassed[0] > ch.kartCheckpointsPassed[1]
+                  ? ch.playerIds[0]
+                  : ch.playerIds[1]
+                : ch.kartProgress[0] >= ch.kartProgress[1]
+                  ? ch.playerIds[0]
+                  : ch.playerIds[1];
+            finishChallengeSession(room, ch, wId);
+          }
+        } else {
+          // Combat duels (gunfight, knife, boxing)
+          if (ch.phaseTimer <= 0) {
+            const p0 = room.players.get(ch.playerIds[0]);
+            const p1 = room.players.get(ch.playerIds[1]);
+            const h0 = p0?.health ?? 0;
+            const h1 = p1?.health ?? 0;
+            const rWin = h0 > h1 ? ch.playerIds[0] : h1 > h0 ? ch.playerIds[1] : null;
+            completeChallengeRound(room, ch, rWin);
+          }
+        }
+      } else if (ch.phase === 'round_end') {
+        if (ch.phaseTimer <= 0) {
+          ch.round += 1;
+          ch.phase = 'countdown';
+          ch.phaseTimer = 2.2;
+          setupChallengeRound(room, ch);
+        }
+      } else if (ch.phase === 'finished') {
+        if (ch.phaseTimer <= 0) {
+          cleanupFinishedChallenge(room, ch);
+        }
+      }
+    }
+  }
+
   function sortAndRankStandings(race: RaceStateSnapshot) {
     race.standings.sort((a, b) => {
       if (a.finished !== b.finished) return a.finished ? -1 : 1;
@@ -525,6 +1326,21 @@ async function startServer() {
 
   function startCountdown(room: ServerRoom) {
     if (room.phase !== 'lobby') return;
+    if (room.settings.mode === 'freeroam') {
+      room.phase = 'playing';
+      room.countdownRemaining = 0;
+      room.timeRemaining = 0;
+      room.autoStartTriggered = false;
+      room.projectiles = [];
+      room.challenges.clear();
+      room.pendingChallenges.clear();
+      let idx = 0;
+      for (const p of room.players.values()) {
+        resetPlayerForMatch(p, room, idx++);
+      }
+      io.to(room.code).emit('room:state', serializeRoom(room));
+      return;
+    }
     room.phase = 'countdown';
     room.countdownRemaining = 3;
     room.autoStartTriggered = false;
@@ -578,16 +1394,28 @@ async function startServer() {
     victim.alive = false;
     victim.health = 0;
     victim.deaths += 1;
-    victim.respawnAt = Date.now() + 3000;
+    victim.respawnAt = victim.activeChallengeId ? 0 : Date.now() + 3000;
+
+    const vProfile = socialProfiles.get(victim.token);
+    if (vProfile) {
+      vProfile.stats.deaths += 1;
+      emitSocialState(victim.token);
+    }
 
     if (killer && killer.id !== victim.id) {
       killer.kills += 1;
       killer.coins += 15;
+      syncPlayerProfile(killer, room);
+      const kProfile = socialProfiles.get(killer.token);
+      if (kProfile) {
+        kProfile.stats.kills += 1;
+        emitSocialState(killer.token);
+      }
       if (room.settings.mode === 'team') {
         room.teamScores[killer.team] += 1;
       }
-      // Unlock milestone weapons on kills
-      if (!room.settings.allWeaponsUnlocked && room.settings.mode !== 'slipper') {
+      // Unlock milestone weapons on kills in non-freeroam arena modes
+      if (room.settings.mode !== 'freeroam' && !room.settings.allWeaponsUnlocked && room.settings.mode !== 'slipper') {
         if (killer.kills >= WEAPONS.rocket.unlockKills && !killer.unlockedWeapons.includes('rocket')) {
           killer.unlockedWeapons.push('rocket');
           io.to(killer.socketId).emit('weapon:unlocked', { weapon: 'rocket' });
@@ -610,12 +1438,25 @@ async function startServer() {
       weapon,
     });
 
+    if (victim.activeChallengeId) {
+      const ch = room.challenges.get(victim.activeChallengeId);
+      if (ch && ch.phase === 'active') {
+        const roundWinnerId = ch.playerIds.find((id) => id !== victim.id) ?? null;
+        completeChallengeRound(room, ch, roundWinnerId);
+        return;
+      }
+    }
+
+    if (room.settings.mode === 'freeroam') {
+      return;
+    }
+
     const modeLimit = GAME_MODES[room.settings.mode].scoreLimit;
     if (room.settings.mode === 'team') {
       if (room.teamScores[0] >= modeLimit || room.teamScores[1] >= modeLimit) {
         finishMatch(room);
       }
-    } else if (killer && killer.kills >= modeLimit) {
+    } else if (modeLimit > 0 && killer && killer.kills >= modeLimit) {
       finishMatch(room);
     }
   }
@@ -634,6 +1475,9 @@ async function startServer() {
     if (Date.now() < victim.spawnProtectedUntil) return;
     if (attacker && attacker.id !== victim.id && room.settings.mode === 'team' && attacker.team === victim.team) {
       return; // No friendly fire in Team Battle
+    }
+    if (!canDamageInFreeRoam(room, attacker, victim)) {
+      return;
     }
 
     const kbMult = GAME_MODES[room.settings.mode].knockbackMult;
@@ -686,6 +1530,15 @@ async function startServer() {
 
     socket.leave(room.code);
     releasePlayerParkClaims(room, player);
+    forfeitChallengeForPlayer(room, player.id);
+
+    const profile = socialProfiles.get(player.token);
+    if (profile && profile.activeSocketId === socket.id) {
+      profile.activeSocketId = null;
+      if (explicitLeave || room.phase === 'lobby') {
+        profile.roomCode = null;
+      }
+    }
 
     if (explicitLeave || room.phase === 'lobby') {
       room.players.delete(player.id);
@@ -710,6 +1563,16 @@ async function startServer() {
   }
 
   io.on('connection', (socket) => {
+    socket.on('social:sync', (payload, ack) => {
+      const token =
+        typeof payload?.token === 'string' && payload.token.length >= 6 ? payload.token.slice(0, 64) : socket.id;
+      const name = sanitizeName(payload?.name);
+      const profile = getOrCreateSocialProfile(token, name);
+      profile.activeSocketId = socket.id;
+      emitSocialState(token);
+      ack?.({ ok: true, friendCode: profile.friendCode });
+    });
+
     socket.on('room:create', (payload, ack) => {
       try {
         detachSocket(socket, true);
@@ -718,6 +1581,9 @@ async function startServer() {
         const isPublic = Boolean(payload?.isPublic);
         const mode: GameMode =
           payload?.mode && Object.prototype.hasOwnProperty.call(GAME_MODES, payload.mode) ? payload.mode : 'ffa';
+
+        const profile = getOrCreateSocialProfile(token, name);
+        profile.activeSocketId = socket.id;
 
         const code = generateRoomCode();
         const settings: RoomSettings = {
@@ -728,7 +1594,8 @@ async function startServer() {
         };
 
         const playerId = token;
-        const spawn = SPAWN_POINTS[0];
+        const spawn = mode === 'freeroam' ? { x: 0, y: 0.2, z: 7.5, yaw: 0 } : SPAWN_POINTS[0];
+        const unlocked = getUnlockedWeapons(settings, 0, profile);
         const player: ServerPlayer = {
           id: playerId,
           socketId: socket.id,
@@ -750,15 +1617,15 @@ async function startServer() {
           vx: 0,
           vy: 0,
           vz: 0,
-          weapon: mode === 'slipper' ? 'slipper' : 'banana',
-          unlockedWeapons: getUnlockedWeapons(settings, 0),
+          weapon: mode === 'slipper' ? 'slipper' : unlocked[0] || 'banana',
+          unlockedWeapons: unlocked,
           ammo: createInitialAmmo(),
           kills: 0,
           deaths: 0,
           stuckPlungers: 0,
           soakedUntil: 0,
           respawnAt: 0,
-          coins: 100,
+          coins: mode === 'freeroam' ? profile.coins : 100,
           lastFireAt: 0,
           lastMoveAt: Date.now(),
           reloadingUntil: 0,
@@ -767,13 +1634,18 @@ async function startServer() {
           lastAttackWeapon: null,
           spawnProtectedUntil: 0,
           disconnectedAt: null,
+          pvpEnabled: false,
+          activeChallengeId: null,
+          friendCode: profile.friendCode,
+          emote: null,
         };
 
+        const startImmediately = mode === 'freeroam' && payload?.startImmediately !== false;
         const room: ServerRoom = {
           code,
           isPublic,
           hostId: playerId,
-          phase: 'lobby',
+          phase: startImmediately ? 'playing' : 'lobby',
           settings,
           countdownRemaining: 0,
           timeRemaining: settings.matchDurationSec,
@@ -789,14 +1661,18 @@ async function startServer() {
           teamScores: [0, 0],
           lastTickAt: Date.now(),
           autoStartTriggered: false,
+          challenges: new Map(),
+          pendingChallenges: new Map(),
         };
 
+        profile.roomCode = code;
         rooms.set(code, room);
         socketToPlayer.set(socket.id, { roomCode: code, playerId });
         socket.join(code);
 
         const state = serializeRoom(room);
         io.to(code).emit('room:state', state);
+        emitSocialState(token);
         ack?.({ ok: true, playerId, room: state });
       } catch (err) {
         ack?.({ ok: false, error: 'Failed to create room' });
@@ -813,6 +1689,8 @@ async function startServer() {
         }
         const name = sanitizeName(payload?.name);
         const token = typeof payload?.token === 'string' && payload.token.length >= 6 ? payload.token.slice(0, 64) : socket.id;
+        const profile = getOrCreateSocialProfile(token, name);
+        profile.activeSocketId = socket.id;
 
         // Reconnect existing player if token matches
         const existing = room.players.get(token);
@@ -822,10 +1700,13 @@ async function startServer() {
           existing.name = name;
           existing.connected = true;
           existing.disconnectedAt = null;
+          profile.activeSocketId = socket.id;
+          profile.roomCode = room.code;
           socketToPlayer.set(socket.id, { roomCode: room.code, playerId: existing.id });
           socket.join(room.code);
           const state = serializeRoom(room);
           io.to(room.code).emit('room:state', state);
+          emitSocialState(token);
           ack?.({ ok: true, playerId: existing.id, room: state });
           return;
         }
@@ -836,6 +1717,8 @@ async function startServer() {
         }
 
         detachSocket(socket, true);
+        profile.activeSocketId = socket.id;
+        profile.roomCode = room.code;
 
         const index = room.players.size;
         let team0Count = 0;
@@ -852,6 +1735,7 @@ async function startServer() {
           KART_COLOR_PRESETS.find((c) => !usedKartColors.has(c.id)) ??
           KART_COLOR_PRESETS[index % KART_COLOR_PRESETS.length];
 
+        const unlocked = getUnlockedWeapons(room.settings, 0, profile);
         const player: ServerPlayer = {
           id: token,
           socketId: socket.id,
@@ -873,15 +1757,15 @@ async function startServer() {
           vx: 0,
           vy: 0,
           vz: 0,
-          weapon: room.settings.mode === 'slipper' ? 'slipper' : 'banana',
-          unlockedWeapons: getUnlockedWeapons(room.settings, 0),
+          weapon: room.settings.mode === 'slipper' ? 'slipper' : unlocked[0] || 'banana',
+          unlockedWeapons: unlocked,
           ammo: createInitialAmmo(),
           kills: 0,
           deaths: 0,
           stuckPlungers: 0,
           soakedUntil: 0,
           respawnAt: 0,
-          coins: 100,
+          coins: room.settings.mode === 'freeroam' ? profile.coins : 100,
           lastFireAt: 0,
           lastMoveAt: Date.now(),
           reloadingUntil: 0,
@@ -890,6 +1774,10 @@ async function startServer() {
           lastAttackWeapon: null,
           spawnProtectedUntil: 0,
           disconnectedAt: null,
+          pvpEnabled: false,
+          activeChallengeId: null,
+          friendCode: profile.friendCode,
+          emote: null,
         };
         resetPlayerForMatch(player, room, index);
 
@@ -899,9 +1787,204 @@ async function startServer() {
 
         const state = serializeRoom(room);
         io.to(room.code).emit('room:state', state);
+        emitSocialState(token);
         ack?.({ ok: true, playerId: player.id, room: state });
       } catch (err) {
         ack?.({ ok: false, error: 'Failed to join room' });
+      }
+    });
+
+    socket.on('room:quickFreeRoam', (payload, ack) => {
+      try {
+        const name = sanitizeName(payload?.name);
+        const token = typeof payload?.token === 'string' && payload.token.length >= 6 ? payload.token.slice(0, 64) : socket.id;
+        const profile = getOrCreateSocialProfile(token, name);
+        profile.activeSocketId = socket.id;
+
+        let targetRoom: ServerRoom | null = null;
+        for (const room of rooms.values()) {
+          if (
+            room.isPublic &&
+            room.settings.mode === 'freeroam' &&
+            room.phase === 'playing' &&
+            (room.players.has(token) || room.players.size < MAX_PLAYERS_PER_ROOM)
+          ) {
+            targetRoom = room;
+            break;
+          }
+        }
+
+        if (targetRoom) {
+          const existing = targetRoom.players.get(token);
+          if (existing) {
+            detachSocket(socket, false);
+            existing.socketId = socket.id;
+            existing.name = name;
+            existing.connected = true;
+            existing.disconnectedAt = null;
+            profile.activeSocketId = socket.id;
+            profile.roomCode = targetRoom.code;
+            socketToPlayer.set(socket.id, { roomCode: targetRoom.code, playerId: existing.id });
+            socket.join(targetRoom.code);
+            const state = serializeRoom(targetRoom);
+            io.to(targetRoom.code).emit('room:state', state);
+            emitSocialState(token);
+            ack?.({ ok: true, playerId: existing.id, room: state });
+            return;
+          }
+
+          detachSocket(socket, true);
+          profile.activeSocketId = socket.id;
+          profile.roomCode = targetRoom.code;
+          const index = targetRoom.players.size;
+          const usedColors = new Set(Array.from(targetRoom.players.values()).map((p) => p.color));
+          const color = PLAYER_COLORS.find((c) => !usedColors.has(c)) ?? PLAYER_COLORS[index % PLAYER_COLORS.length];
+          const usedKartColors = new Set(Array.from(targetRoom.players.values()).map((p) => p.kartColorId));
+          const kartPreset =
+            KART_COLOR_PRESETS.find((c) => !usedKartColors.has(c.id)) ??
+            KART_COLOR_PRESETS[index % KART_COLOR_PRESETS.length];
+          const unlocked = getUnlockedWeapons(targetRoom.settings, 0, profile);
+          const player: ServerPlayer = {
+            id: token,
+            socketId: socket.id,
+            token,
+            name,
+            color,
+            kartColorId: kartPreset.id,
+            team: index % 2 === 0 ? 0 : 1,
+            ready: true,
+            connected: true,
+            alive: true,
+            health: 100,
+            maxHealth: 100,
+            x: 0,
+            y: 0.2,
+            z: 7.5,
+            yaw: 0,
+            pitch: 0,
+            vx: 0,
+            vy: 0,
+            vz: 0,
+            weapon: unlocked[0] || 'banana',
+            unlockedWeapons: unlocked,
+            ammo: createInitialAmmo(),
+            kills: 0,
+            deaths: 0,
+            stuckPlungers: 0,
+            soakedUntil: 0,
+            respawnAt: 0,
+            coins: profile.coins,
+            lastFireAt: 0,
+            lastMoveAt: Date.now(),
+            reloadingUntil: 0,
+            lastAttackerId: null,
+            lastAttackedAt: 0,
+            lastAttackWeapon: null,
+            spawnProtectedUntil: 0,
+            disconnectedAt: null,
+            pvpEnabled: false,
+            activeChallengeId: null,
+            friendCode: profile.friendCode,
+            emote: null,
+          };
+          resetPlayerForMatch(player, targetRoom, index);
+          targetRoom.players.set(player.id, player);
+          socketToPlayer.set(socket.id, { roomCode: targetRoom.code, playerId: player.id });
+          socket.join(targetRoom.code);
+          const state = serializeRoom(targetRoom);
+          io.to(targetRoom.code).emit('room:state', state);
+          emitSocialState(token);
+          ack?.({ ok: true, playerId: player.id, room: state });
+          return;
+        }
+
+        // Create a fresh persistent public Free Roam city immediately
+        detachSocket(socket, true);
+        profile.activeSocketId = socket.id;
+        const code = generateRoomCode();
+        const settings: RoomSettings = {
+          mode: 'freeroam',
+          allWeaponsUnlocked: false,
+          matchDurationSec: 0,
+          lapCount: 3,
+        };
+        const unlocked = getUnlockedWeapons(settings, 0, profile);
+        const player: ServerPlayer = {
+          id: token,
+          socketId: socket.id,
+          token,
+          name,
+          color: PLAYER_COLORS[0],
+          kartColorId: KART_COLOR_PRESETS[0].id,
+          team: 0,
+          ready: true,
+          connected: true,
+          alive: true,
+          health: 100,
+          maxHealth: 100,
+          x: 0,
+          y: 0.2,
+          z: 7.5,
+          yaw: 0,
+          pitch: 0,
+          vx: 0,
+          vy: 0,
+          vz: 0,
+          weapon: unlocked[0] || 'banana',
+          unlockedWeapons: unlocked,
+          ammo: createInitialAmmo(),
+          kills: 0,
+          deaths: 0,
+          stuckPlungers: 0,
+          soakedUntil: 0,
+          respawnAt: 0,
+          coins: profile.coins,
+          lastFireAt: 0,
+          lastMoveAt: Date.now(),
+          reloadingUntil: 0,
+          lastAttackerId: null,
+          lastAttackedAt: 0,
+          lastAttackWeapon: null,
+          spawnProtectedUntil: 0,
+          disconnectedAt: null,
+          pvpEnabled: false,
+          activeChallengeId: null,
+          friendCode: profile.friendCode,
+          emote: null,
+        };
+        const room: ServerRoom = {
+          code,
+          isPublic: true,
+          hostId: token,
+          phase: 'playing',
+          settings,
+          countdownRemaining: 0,
+          timeRemaining: 0,
+          players: new Map([[token, player]]),
+          projectiles: [],
+          doors: {},
+          park: createInitialParkState(),
+          seatInputs: {},
+          city: createInitialCityFeaturesState(),
+          airHockeyInputs: {},
+          rides: createInitialRidesState(),
+          race: createInitialRaceState(3),
+          teamScores: [0, 0],
+          lastTickAt: Date.now(),
+          autoStartTriggered: false,
+          challenges: new Map(),
+          pendingChallenges: new Map(),
+        };
+        profile.roomCode = code;
+        rooms.set(code, room);
+        socketToPlayer.set(socket.id, { roomCode: code, playerId: token });
+        socket.join(code);
+        const state = serializeRoom(room);
+        io.to(code).emit('room:state', state);
+        emitSocialState(token);
+        ack?.({ ok: true, playerId: token, room: state });
+      } catch (err) {
+        ack?.({ ok: false, error: 'Failed to join Free Roam' });
       }
     });
 
@@ -963,8 +2046,9 @@ async function startServer() {
       }
 
       for (const p of room.players.values()) {
-        p.unlockedWeapons = getUnlockedWeapons(room.settings, 0);
-        p.weapon = room.settings.mode === 'slipper' ? 'slipper' : 'banana';
+        const profile = socialProfiles.get(p.token);
+        p.unlockedWeapons = getUnlockedWeapons(room.settings, 0, profile);
+        p.weapon = room.settings.mode === 'slipper' ? 'slipper' : p.unlockedWeapons[0] || 'banana';
       }
       io.to(room.code).emit('room:state', serializeRoom(room));
     });
@@ -1025,11 +2109,494 @@ async function startServer() {
       room.airHockeyInputs = {};
       room.rides = createInitialRidesState();
       room.race = createInitialRaceState(room.settings.lapCount || 3);
+      room.challenges.clear();
+      room.pendingChallenges.clear();
       let idx = 0;
       for (const p of room.players.values()) {
         p.ready = false;
         resetPlayerForMatch(p, room, idx++);
       }
+      io.to(room.code).emit('room:state', serializeRoom(room));
+    });
+
+    // ---------------- FREE ROAM, CHALLENGE & SOCIAL HANDLERS ----------------
+    socket.on('freeroam:togglePvp', (payload) => {
+      const link = socketToPlayer.get(socket.id);
+      if (!link) return;
+      const room = rooms.get(link.roomCode);
+      if (!room || room.settings.mode !== 'freeroam') return;
+      const player = room.players.get(link.playerId);
+      if (!player || player.activeChallengeId) return;
+      player.pvpEnabled = typeof payload?.enabled === 'boolean' ? payload.enabled : !player.pvpEnabled;
+      io.to(room.code).emit('room:state', serializeRoom(room));
+    });
+
+    socket.on('freeroam:buyWeapon', (payload, ack) => {
+      const link = socketToPlayer.get(socket.id);
+      if (!link) {
+        ack?.({ ok: false, error: 'Join a room first.' });
+        return;
+      }
+      const room = rooms.get(link.roomCode);
+      if (!room || room.phase !== 'playing' || room.settings.mode !== 'freeroam') {
+        ack?.({ ok: false, error: 'Armory is only open during Free Roam.' });
+        return;
+      }
+      const player = room.players.get(link.playerId);
+      if (!player || !player.alive || player.activeChallengeId) {
+        ack?.({ ok: false, error: 'Unavailable during challenge or respawn.' });
+        return;
+      }
+
+      const weaponId = String(payload?.weapon || '') as WeaponId;
+      const entry = FREE_ROAM_WEAPON_CATALOG.find((w) => w.weapon === weaponId);
+      if (!entry) {
+        ack?.({ ok: false, error: 'Weapon not found' });
+        return;
+      }
+      if (player.unlockedWeapons.includes(weaponId)) {
+        player.weapon = weaponId;
+        player.ammo[weaponId] = WEAPONS[weaponId].maxAmmo;
+        syncPlayerProfile(player, room);
+        io.to(room.code).emit('room:state', serializeRoom(room));
+        ack?.({ ok: true, equipped: weaponId });
+        return;
+      }
+      if (player.coins < entry.price) {
+        ack?.({ ok: false, error: `Need ${entry.price} coins` });
+        return;
+      }
+      player.coins -= entry.price;
+      player.unlockedWeapons.push(weaponId);
+      player.weapon = weaponId;
+      player.ammo[weaponId] = WEAPONS[weaponId].maxAmmo;
+      syncPlayerProfile(player, room);
+      io.to(room.code).emit('city:sfx', {
+        kind: 'cash',
+        x: WEAPON_SHOP_POS.x,
+        y: 1.2,
+        z: WEAPON_SHOP_POS.z,
+        playerId: player.id,
+      });
+      io.to(player.socketId).emit('weapon:unlocked', { weapon: weaponId });
+      io.to(room.code).emit('room:state', serializeRoom(room));
+      ack?.({ ok: true, equipped: weaponId });
+    });
+
+    socket.on('freeroam:fastTravel', (payload, ack) => {
+      const link = socketToPlayer.get(socket.id);
+      if (!link) {
+        ack?.({ ok: false, error: 'Join a room first.' });
+        return;
+      }
+      const room = rooms.get(link.roomCode);
+      if (!room || room.phase !== 'playing' || room.settings.mode !== 'freeroam') {
+        ack?.({ ok: false, error: 'Fast travel is available in active Free Roam.' });
+        return;
+      }
+      const player = room.players.get(link.playerId);
+      if (!player || !player.alive || player.activeChallengeId) {
+        ack?.({ ok: false, error: 'Cannot fast travel during a challenge.' });
+        return;
+      }
+
+      const activityId = String(payload?.activityId || '');
+      const act = FREE_ROAM_ACTIVITIES.find((a) => a.id === activityId);
+      if (!act) {
+        ack?.({ ok: false, error: 'Unknown destination' });
+        return;
+      }
+      releasePlayerParkClaims(room, player);
+      player.x = act.x;
+      player.y = act.y;
+      player.z = act.z;
+      player.yaw = act.yaw;
+      player.vx = 0;
+      player.vy = 0;
+      player.vz = 0;
+      io.to(player.socketId).emit('player:correct', { x: player.x, y: player.y, z: player.z, yaw: player.yaw });
+      io.to(room.code).emit('room:state', serializeRoom(room));
+      ack?.({ ok: true });
+    });
+
+    socket.on('challenge:send', (payload, ack) => {
+      const link = socketToPlayer.get(socket.id);
+      if (!link) return;
+      const room = rooms.get(link.roomCode);
+      if (!room || room.phase !== 'playing' || room.settings.mode !== 'freeroam') {
+        ack?.({ ok: false, error: 'Challenges are available in active Free Roam.' });
+        return;
+      }
+      const from = room.players.get(link.playerId);
+      if (!from || !from.alive || from.activeChallengeId) {
+        ack?.({ ok: false, error: 'Finish your current challenge first.' });
+        return;
+      }
+      const targetId = String(payload?.targetId || '');
+      const target = room.players.get(targetId);
+      if (!target || !target.connected || target.id === from.id) {
+        ack?.({ ok: false, error: 'Target player is unavailable.' });
+        return;
+      }
+      if (target.activeChallengeId) {
+        ack?.({ ok: false, error: `${target.name} is already in a challenge.` });
+        return;
+      }
+      const targetProf = socialProfiles.get(target.token);
+      if (targetProf?.blocked.has(from.token)) {
+        ack?.({ ok: false, error: 'Unable to send challenge to this player.' });
+        return;
+      }
+      const type = String(payload?.type || 'gunfight') as ChallengeType;
+      if (!Object.prototype.hasOwnProperty.call(CHALLENGE_TYPES, type)) {
+        ack?.({ ok: false, error: 'Invalid challenge type.' });
+        return;
+      }
+      const rawBo = Number(payload?.bestOf);
+      const bestOf: ChallengeBestOf = rawBo === 3 || rawBo === 5 ? rawBo : 1;
+
+      // Replace duplicate invite between the same two players
+      for (const [eid, einv] of room.pendingChallenges.entries()) {
+        if (einv.fromId === from.id && einv.toId === target.id) {
+          room.pendingChallenges.delete(eid);
+        }
+      }
+
+      const invite: PendingChallengeInvite = {
+        id: `cinv-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+        fromId: from.id,
+        fromName: from.name,
+        toId: target.id,
+        type,
+        bestOf: CHALLENGE_TYPES[type].supportsBestOf ? bestOf : 1,
+        expiresAt: Date.now() + 15000,
+      };
+      room.pendingChallenges.set(invite.id, invite);
+      io.to(target.socketId).emit('challenge:incoming', invite);
+      ack?.({ ok: true, invite });
+    });
+
+    socket.on('challenge:respond', (payload, ack) => {
+      const link = socketToPlayer.get(socket.id);
+      if (!link) {
+        ack?.({ ok: false, error: 'Not in a room.' });
+        return;
+      }
+      const room = rooms.get(link.roomCode);
+      if (!room || room.phase !== 'playing' || room.settings.mode !== 'freeroam') {
+        ack?.({ ok: false, error: 'Free Roam unavailable.' });
+        return;
+      }
+      const inviteId = String(payload?.inviteId || '');
+      const accept = Boolean(payload?.accept);
+      const inv = room.pendingChallenges.get(inviteId);
+      if (!inv || inv.toId !== link.playerId) {
+        ack?.({ ok: false, error: 'Challenge invite expired.' });
+        return;
+      }
+      room.pendingChallenges.delete(inviteId);
+      const from = room.players.get(inv.fromId);
+      const to = room.players.get(inv.toId);
+      if (!accept) {
+        if (from?.connected) {
+          io.to(from.socketId).emit('challenge:declined', {
+            inviteId,
+            byId: inv.toId,
+            byName: to?.name ?? 'Player',
+          });
+        }
+        ack?.({ ok: true, accepted: false });
+        return;
+      }
+      if (!from || !to || !from.connected || !to.connected || from.activeChallengeId || to.activeChallengeId) {
+        ack?.({ ok: false, error: 'One of the players is no longer available.' });
+        return;
+      }
+      const ch = startChallengeSession(room, from, to, inv.type, inv.bestOf);
+      ack?.({ ok: Boolean(ch), accepted: true });
+    });
+
+    socket.on('challenge:forfeit', () => {
+      const link = socketToPlayer.get(socket.id);
+      if (!link) return;
+      const room = rooms.get(link.roomCode);
+      if (!room) return;
+      forfeitChallengeForPlayer(room, link.playerId);
+    });
+
+    socket.on('challenge:targetHit', (payload) => {
+      const link = socketToPlayer.get(socket.id);
+      if (!link) return;
+      const room = rooms.get(link.roomCode);
+      if (!room || room.phase !== 'playing') return;
+      const player = room.players.get(link.playerId);
+      if (!player || !player.activeChallengeId) return;
+      const ch = room.challenges.get(player.activeChallengeId);
+      if (!ch || ch.type !== 'target_shoot' || ch.phase !== 'active') return;
+      const idx = Math.floor(Number(payload?.targetIndex));
+      const posInActive = ch.activeTargetIndices.indexOf(idx);
+      if (posInActive < 0) return;
+
+      const targetSpec = TARGET_SHOOT_LAYOUT[idx];
+      if (!targetSpec) return;
+      const pIdx = ch.playerIds.indexOf(player.id);
+      if (pIdx < 0) return;
+      ch.roundScores[pIdx] += targetSpec.points;
+      ch.activeTargetIndices.splice(posInActive, 1);
+      if (ch.activeTargetIndices.length === 0) {
+        const nextIdx = (idx + 1 + Math.floor(Math.random() * (TARGET_SHOOT_LAYOUT.length - 1))) % TARGET_SHOOT_LAYOUT.length;
+        let nextIdx2 = (nextIdx + 2) % TARGET_SHOOT_LAYOUT.length;
+        if (nextIdx2 === nextIdx) nextIdx2 = (nextIdx + 1) % TARGET_SHOOT_LAYOUT.length;
+        ch.activeTargetIndices = [nextIdx, nextIdx2];
+        ch.targetCycleTimer = 2.5;
+      }
+      io.to(room.code).emit('room:state', serializeRoom(room));
+    });
+
+    socket.on('social:friendRequest', (payload, ack) => {
+      const link = socketToPlayer.get(socket.id);
+      const token =
+        link?.playerId ??
+        (typeof payload?.token === 'string' && payload.token.length >= 6 ? payload.token.slice(0, 64) : '');
+      const me = token ? socialProfiles.get(token) : null;
+      if (!me) {
+        ack?.({ ok: false, error: 'Profile not synced yet.' });
+        return;
+      }
+      let targetToken: string | undefined;
+      if (typeof payload?.targetId === 'string' && socialProfiles.has(payload.targetId)) {
+        targetToken = payload.targetId;
+      } else if (typeof payload?.friendCode === 'string') {
+        targetToken = friendCodeToToken.get(payload.friendCode.trim().toUpperCase());
+      }
+      if (!targetToken || targetToken === me.token) {
+        ack?.({ ok: false, error: 'Player or friend code not found.' });
+        return;
+      }
+      const target = socialProfiles.get(targetToken);
+      if (!target) {
+        ack?.({ ok: false, error: 'Player not found.' });
+        return;
+      }
+      if (target.blocked.has(me.token)) {
+        ack?.({ ok: false, error: 'Cannot send request to this player.' });
+        return;
+      }
+      if (me.friends.has(target.token)) {
+        ack?.({ ok: false, error: 'Already friends!' });
+        return;
+      }
+      if (me.requestsIn.has(target.token)) {
+        // Mutual request: auto-accept!
+        me.requestsIn.delete(target.token);
+        me.friends.add(target.token);
+        target.friends.add(me.token);
+        emitSocialState(me.token);
+        emitSocialState(target.token);
+        ack?.({ ok: true, autoAccepted: true });
+        return;
+      }
+      target.requestsIn.add(me.token);
+      emitSocialState(target.token);
+      ack?.({ ok: true });
+    });
+
+    socket.on('social:friendRespond', (payload) => {
+      const link = socketToPlayer.get(socket.id);
+      const token =
+        link?.playerId ??
+        (typeof payload?.token === 'string' && payload.token.length >= 6 ? payload.token.slice(0, 64) : '');
+      const me = token ? socialProfiles.get(token) : null;
+      if (!me) return;
+      const fromId = String(payload?.fromId || '');
+      const accept = Boolean(payload?.accept);
+      me.requestsIn.delete(fromId);
+      if (accept) {
+        const other = socialProfiles.get(fromId);
+        if (other && !me.blocked.has(fromId) && !other.blocked.has(me.token)) {
+          me.friends.add(fromId);
+          other.friends.add(me.token);
+          emitSocialState(other.token);
+        }
+      }
+      emitSocialState(me.token);
+    });
+
+    socket.on('social:friendRemove', (payload) => {
+      const link = socketToPlayer.get(socket.id);
+      if (!link) return;
+      const me = socialProfiles.get(link.playerId);
+      if (!me) return;
+      const targetId = String(payload?.targetId || '');
+      me.friends.delete(targetId);
+      const other = socialProfiles.get(targetId);
+      if (other) {
+        other.friends.delete(me.token);
+        emitSocialState(other.token);
+      }
+      emitSocialState(me.token);
+    });
+
+    socket.on('social:inviteFriend', (payload, ack) => {
+      const link = socketToPlayer.get(socket.id);
+      if (!link) {
+        ack?.({ ok: false, error: 'Join a room first.' });
+        return;
+      }
+      const room = rooms.get(link.roomCode);
+      const me = socialProfiles.get(link.playerId);
+      if (!room || !me) {
+        ack?.({ ok: false, error: 'Room unavailable.' });
+        return;
+      }
+      const targetId = String(payload?.targetId || '');
+      const target = socialProfiles.get(targetId);
+      if (!target || !target.activeSocketId || !me.friends.has(targetId)) {
+        ack?.({ ok: false, error: 'Friend is currently offline.' });
+        return;
+      }
+      if (target.blocked.has(me.token)) {
+        ack?.({ ok: false, error: 'Unable to invite player.' });
+        return;
+      }
+      const invite: RoomInviteSnapshot = {
+        id: `rinv-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+        fromId: me.token,
+        fromName: me.name,
+        roomCode: room.code,
+        modeName: GAME_MODES[room.settings.mode].name,
+        createdAt: Date.now(),
+      };
+      io.to(target.activeSocketId).emit('social:roomInvite', invite);
+      ack?.({ ok: true });
+    });
+
+    socket.on('social:mute', (payload) => {
+      const link = socketToPlayer.get(socket.id);
+      if (!link) return;
+      const me = socialProfiles.get(link.playerId);
+      const targetId = String(payload?.targetId || '');
+      if (!me || !targetId || targetId === me.token) return;
+      if (payload?.muted === false) me.muted.delete(targetId);
+      else me.muted.add(targetId);
+      emitSocialState(me.token);
+    });
+
+    socket.on('social:block', (payload) => {
+      const link = socketToPlayer.get(socket.id);
+      if (!link) return;
+      const me = socialProfiles.get(link.playerId);
+      const targetId = String(payload?.targetId || '');
+      if (!me || !targetId || targetId === me.token) return;
+      if (payload?.blocked === false) {
+        me.blocked.delete(targetId);
+      } else {
+        me.blocked.add(targetId);
+        me.muted.add(targetId);
+        me.friends.delete(targetId);
+        me.requestsIn.delete(targetId);
+        const other = socialProfiles.get(targetId);
+        if (other) {
+          other.friends.delete(me.token);
+          emitSocialState(other.token);
+        }
+      }
+      emitSocialState(me.token);
+    });
+
+    socket.on('social:report', (payload, ack) => {
+      const link = socketToPlayer.get(socket.id);
+      if (!link) {
+        ack?.({ ok: false, error: 'Join a room first.' });
+        return;
+      }
+      const me = socialProfiles.get(link.playerId);
+      if (!me) {
+        ack?.({ ok: false, error: 'Profile not synced.' });
+        return;
+      }
+      const now = Date.now();
+      if (now - me.lastReportAt < 10000) {
+        ack?.({ ok: false, error: 'Please wait a moment before reporting again.' });
+        return;
+      }
+      const targetId = String(payload?.targetId || '');
+      if (!targetId || targetId === me.token) {
+        ack?.({ ok: false, error: 'Invalid player.' });
+        return;
+      }
+      const reason = sanitizeChatText(payload?.reason) || 'Unsportsmanlike behavior';
+      me.lastReportAt = now;
+      playerReports.push({
+        id: `rep-${now}-${playerReports.length + 1}`,
+        reporterId: me.token,
+        targetId,
+        reason,
+        roomCode: link.roomCode,
+        createdAt: now,
+      });
+      if (playerReports.length > 500) playerReports.shift();
+      ack?.({ ok: true });
+    });
+
+    socket.on('chat:send', (payload, ack) => {
+      const link = socketToPlayer.get(socket.id);
+      if (!link) {
+        ack?.({ ok: false, error: 'Join a room first.' });
+        return;
+      }
+      const room = rooms.get(link.roomCode);
+      if (!room) {
+        ack?.({ ok: false, error: 'Room unavailable.' });
+        return;
+      }
+      const player = room.players.get(link.playerId);
+      const me = socialProfiles.get(link.playerId);
+      if (!player || !me) {
+        ack?.({ ok: false, error: 'Player unavailable.' });
+        return;
+      }
+
+      const now = Date.now();
+      if (now - me.lastChatAt < 700) {
+        ack?.({ ok: false, error: 'Sending messages too fast.' });
+        return;
+      }
+      const text = sanitizeChatText(payload?.text);
+      if (!text) {
+        ack?.({ ok: false, error: 'Message cannot be empty.' });
+        return;
+      }
+      me.lastChatAt = now;
+      const msg: ChatMessageSnapshot = {
+        id: `msg-${now}-${Math.floor(Math.random() * 1000)}`,
+        senderId: player.id,
+        senderName: player.name,
+        senderColor: player.color,
+        text,
+        timestamp: now,
+      };
+      for (const recip of room.players.values()) {
+        if (!recip.connected) continue;
+        const rProf = socialProfiles.get(recip.token);
+        if (rProf && (rProf.blocked.has(player.token) || rProf.muted.has(player.token))) {
+          continue;
+        }
+        io.to(recip.socketId).emit('chat:message', msg);
+      }
+      ack?.({ ok: true });
+    });
+
+    socket.on('emote:trigger', (payload) => {
+      const link = socketToPlayer.get(socket.id);
+      if (!link) return;
+      const room = rooms.get(link.roomCode);
+      if (!room || room.phase !== 'playing') return;
+      const player = room.players.get(link.playerId);
+      if (!player || !player.alive) return;
+      const emoteId = String(payload?.emoteId || '') as QuickEmoteId;
+      if (!QUICK_EMOTES.some((e) => e.id === emoteId)) return;
+      player.emote = { id: emoteId, until: Date.now() + 2600 };
       io.to(room.code).emit('room:state', serializeRoom(room));
     });
 
@@ -1192,6 +2759,7 @@ async function startServer() {
           if (item.purchasedBy !== player.id) {
             if (player.coins < cat.price) return;
             player.coins -= cat.price;
+            syncPlayerProfile(player, room);
             io.to(room.code).emit('city:sfx', { kind: 'cash', x: player.x, y: player.y + 1, z: player.z, playerId: player.id });
           }
           if (cat.heal > 0) {
@@ -1217,6 +2785,7 @@ async function startServer() {
         if (player.coins < cat.price) return;
 
         player.coins -= cat.price;
+        syncPlayerProfile(player, room);
         if (cat.heal > 0) {
           player.health = Math.min(player.maxHealth, player.health + cat.heal);
         }
@@ -1289,6 +2858,7 @@ async function startServer() {
         const board = room.city.skateboards.find((b) => b.riderId === player.id);
         if (!board) return;
         player.coins += 5;
+        syncPlayerProfile(player, room);
         io.to(room.code).emit('city:sfx', {
           kind: String(payload?.trickType || 'ollie'),
           x: board.x,
@@ -1456,9 +3026,11 @@ async function startServer() {
         const isRecord = recordArcadeLeaderboardScore(room.city.arcade, gameId, player.id, player.name, score);
         if (isRecord) {
           player.coins += 15;
+          syncPlayerProfile(player, room);
           io.to(room.code).emit('city:sfx', { kind: 'goal', playerId: player.id });
         } else if (score > 0) {
           player.coins += 5;
+          syncPlayerProfile(player, room);
         }
         io.to(room.code).emit('room:state', serializeRoom(room));
       } else if (kind === 'airhockey_input') {
@@ -1920,7 +3492,7 @@ async function startServer() {
         player.yaw = kart.yaw;
         io.to(room.code).emit('room:state', serializeRoom(room));
       } else if (kind === 'exit') {
-        if (room.settings.mode === 'race') return;
+        if (room.settings.mode === 'race' || player.activeChallengeId) return;
         const kart = room.race.karts.find((k) => k.driverId === player.id);
         if (!kart) return;
         kart.driverId = null;
@@ -2287,6 +3859,7 @@ async function startServer() {
 
       if (!player.unlockedWeapons.includes(crate.weapon)) {
         player.unlockedWeapons.push(crate.weapon);
+        if (room.settings.mode === 'freeroam') syncPlayerProfile(player, room);
         io.to(player.socketId).emit('weapon:unlocked', { weapon: crate.weapon });
       }
       player.ammo[crate.weapon] = WEAPONS[crate.weapon].maxAmmo;
@@ -2318,14 +3891,20 @@ async function startServer() {
       const weaponId = room.settings.mode === 'slipper' ? 'slipper' : player.weapon;
       if (!player.unlockedWeapons.includes(weaponId)) return;
 
+      if (player.activeChallengeId) {
+        const ch = room.challenges.get(player.activeChallengeId);
+        if (ch && ch.phase !== 'active') return;
+        if (ch && (ch.type === 'kart_race' || ch.type === 'skateboard_race')) return;
+      }
+
       const spec = WEAPONS[weaponId];
       const now = Date.now();
       if (now < player.reloadingUntil) return;
       if (now - player.lastFireAt < spec.fireRateMs * 0.85) return;
-      if (weaponId !== 'slipper' && player.ammo[weaponId] <= 0) return;
+      if (!isMeleeWeapon(weaponId) && player.ammo[weaponId] <= 0) return;
 
       player.lastFireAt = now;
-      if (weaponId !== 'slipper') {
+      if (!isMeleeWeapon(weaponId)) {
         player.ammo[weaponId] -= 1;
       }
 
@@ -2342,11 +3921,12 @@ async function startServer() {
       const oy = player.y + PLAYER_EYE_HEIGHT - 0.1 + dy * 0.65;
       const oz = player.z + dz * 0.65;
 
-      // Melee mode (Slipper)
-      if (weaponId === 'slipper') {
-        io.to(room.code).emit('player:melee', { playerId: player.id, weapon: 'slipper' });
+      // Melee mode (Slipper, Knife, Boxing)
+      if (isMeleeWeapon(weaponId)) {
+        io.to(room.code).emit('player:melee', { playerId: player.id, weapon: weaponId });
         for (const target of room.players.values()) {
           if (target.id === player.id || !target.alive) continue;
+          if (!canDamageInFreeRoam(room, player, target)) continue;
           const tx = target.x - player.x;
           const ty = target.y + 0.9 - (player.y + PLAYER_EYE_HEIGHT);
           const tz = target.z - player.z;
@@ -2361,9 +3941,9 @@ async function startServer() {
                 player,
                 spec.damage,
                 (tx / horizLen) * spec.knockback,
-                8.5,
+                weaponId === 'boxing' ? 9.5 : weaponId === 'knife' ? 4.0 : 8.5,
                 (tz / horizLen) * spec.knockback,
-                'slipper'
+                weaponId
               );
             }
           }
@@ -2417,8 +3997,14 @@ async function startServer() {
 
     for (const room of rooms.values()) {
       // Prune long-disconnected players during active match
+      const graceMs = room.settings.mode === 'freeroam' ? 45000 : 25000;
       for (const [pid, p] of room.players.entries()) {
-        if (!p.connected && p.disconnectedAt && now - p.disconnectedAt > 25000) {
+        if (!p.connected && p.disconnectedAt && now - p.disconnectedAt > graceMs) {
+          forfeitChallengeForPlayer(room, pid);
+          const prof = socialProfiles.get(p.token);
+          if (prof && prof.roomCode === room.code) {
+            prof.roomCode = null;
+          }
           room.players.delete(pid);
         }
       }
@@ -2442,20 +4028,24 @@ async function startServer() {
           }
         }
       } else if (room.phase === 'playing') {
-        room.timeRemaining = Math.max(0, room.timeRemaining - dt);
-        if (room.settings.mode === 'race' && room.race.active) {
-          for (const s of room.race.standings) {
-            if (!s.finished && s.lapStartAt > 0) {
-              s.currentLapMs = Math.max(0, now - s.lapStartAt);
+        if (room.settings.mode !== 'freeroam') {
+          room.timeRemaining = Math.max(0, room.timeRemaining - dt);
+          if (room.settings.mode === 'race' && room.race.active) {
+            for (const s of room.race.standings) {
+              if (!s.finished && s.lapStartAt > 0) {
+                s.currentLapMs = Math.max(0, now - s.lapStartAt);
+              }
+            }
+            sortAndRankStandings(room.race);
+            if (room.race.finishedGraceEndsAt > 0 && now >= room.race.finishedGraceEndsAt) {
+              finishMatch(room);
             }
           }
-          sortAndRankStandings(room.race);
-          if (room.race.finishedGraceEndsAt > 0 && now >= room.race.finishedGraceEndsAt) {
+          if (room.timeRemaining <= 0) {
             finishMatch(room);
           }
-        }
-        if (room.timeRemaining <= 0) {
-          finishMatch(room);
+        } else {
+          stepChallenges(room, dt);
         }
 
         // Handle respawns & plunger decay
@@ -2517,6 +4107,8 @@ async function startServer() {
               });
               for (const target of room.players.values()) {
                 if (!target.alive) continue;
+                const isSelf = target.id === proj.ownerId;
+                if (!isSelf && !canDamageInFreeRoam(room, attacker, target)) continue;
                 const tx = target.x - proj.x;
                 const ty = target.y + 0.9 - proj.y;
                 const tz = target.z - proj.z;
@@ -2525,7 +4117,6 @@ async function startServer() {
                   const falloff = 1 - (dist / spec.splashRadius) * 0.65;
                   const horiz = Math.hypot(tx, tz) || 1;
                   // Allow rocket-jumping yourself with reduced self-damage!
-                  const isSelf = target.id === proj.ownerId;
                   const dmg = isSelf ? spec.damage * 0.25 * falloff : spec.damage * falloff;
                   applyDamageAndKnockback(
                     room,
@@ -2548,7 +4139,7 @@ async function startServer() {
                 z: proj.z,
                 hitPlayerId: hitPlayer?.id ?? null,
               });
-              if (hitPlayer) {
+              if (hitPlayer && canDamageInFreeRoam(room, attacker, hitPlayer)) {
                 const horiz = Math.hypot(proj.vx, proj.vz) || 1;
                 applyDamageAndKnockback(
                   room,
@@ -2630,6 +4221,7 @@ async function startServer() {
             const wp = winPid ? room.players.get(winPid) : null;
             if (wp) {
               wp.coins += 20;
+              syncPlayerProfile(wp, room);
               recordArcadeLeaderboardScore(room.city.arcade, 'airhockey', wp.id, wp.name, winScore);
             }
           }
@@ -2637,14 +4229,20 @@ async function startServer() {
         if (cityEvents.hoopsFinished) {
           const hf = cityEvents.hoopsFinished;
           const hp = room.players.get(hf.playerId);
-          if (hp && hf.score > 0) hp.coins += Math.min(25, Math.max(5, Math.floor(hf.score / 2)));
+          if (hp && hf.score > 0) {
+            hp.coins += Math.min(25, Math.max(5, Math.floor(hf.score / 2)));
+            syncPlayerProfile(hp, room);
+          }
           recordArcadeLeaderboardScore(room.city.arcade, 'hoops', hf.playerId, hf.playerName, hf.score);
           io.to(room.code).emit('city:sfx', { kind: 'buzzer', x: 41.7, y: 1.5, z: 11.6, playerId: hf.playerId });
         }
         if (cityEvents.moleFinished) {
           const mf = cityEvents.moleFinished;
           const mp = room.players.get(mf.playerId);
-          if (mp && mf.score > 0) mp.coins += Math.min(25, Math.max(5, Math.floor(mf.score / 20)));
+          if (mp && mf.score > 0) {
+            mp.coins += Math.min(25, Math.max(5, Math.floor(mf.score / 20)));
+            syncPlayerProfile(mp, room);
+          }
           recordArcadeLeaderboardScore(room.city.arcade, 'whackamole', mf.playerId, mf.playerName, mf.score);
           io.to(room.code).emit('city:sfx', { kind: 'buzzer', x: 41.7, y: 1.2, z: 15.0, playerId: mf.playerId });
         }

@@ -13,6 +13,7 @@ import {
   Trophy,
   Volume2,
   VolumeX,
+  Compass,
 } from 'lucide-react';
 import {
   GAME_MODES,
@@ -46,6 +47,7 @@ interface MainMenuProps {
   connecting: boolean;
   onChangeName: (name: string) => void;
   onChangeJoinCode: (code: string) => void;
+  onPlayFreeRoam: () => void;
   onPlayOnline: () => void;
   onCreateRoom: () => void;
   onJoinRoom: () => void;
@@ -62,6 +64,7 @@ export const MainMenu: React.FC<MainMenuProps> = ({
   connecting,
   onChangeName,
   onChangeJoinCode,
+  onPlayFreeRoam,
   onPlayOnline,
   onCreateRoom,
   onJoinRoom,
@@ -152,11 +155,21 @@ export const MainMenu: React.FC<MainMenuProps> = ({
           <button
             type="button"
             disabled={connecting}
-            onClick={onPlayOnline}
-            className="w-full h-10 sm:h-11 lg:h-12 rounded-xl bg-amber-400 hover:bg-amber-300 active:scale-[0.99] text-slate-950 font-display font-bold text-base lg:text-lg flex items-center justify-center gap-2 shadow-lg transition-colors"
+            onClick={onPlayFreeRoam}
+            className="w-full h-10 sm:h-11 lg:h-12 rounded-xl bg-emerald-400 hover:bg-emerald-300 active:scale-[0.99] text-slate-950 font-display font-bold text-base lg:text-lg flex items-center justify-center gap-2 shadow-lg transition-colors"
           >
-            <Play className="w-4 h-4 lg:w-5 lg:h-5 fill-current" />
-            <span>{connecting ? 'Connecting...' : 'Play Online'}</span>
+            <Compass className="w-4 h-4 lg:w-5 lg:h-5" />
+            <span>{connecting ? 'Connecting...' : 'Play Free Roam (Chaos City)'}</span>
+          </button>
+
+          <button
+            type="button"
+            disabled={connecting}
+            onClick={onPlayOnline}
+            className="w-full h-9 sm:h-10 lg:h-11 rounded-xl bg-amber-400 hover:bg-amber-300 active:scale-[0.99] text-slate-950 font-display font-bold text-sm lg:text-base flex items-center justify-center gap-2 shadow-md transition-colors"
+          >
+            <Play className="w-4 h-4 fill-current" />
+            <span>{connecting ? 'Connecting...' : 'Quick Match (Arena)'}</span>
           </button>
 
           <div className="grid grid-cols-3 gap-1.5 sm:gap-2">
@@ -212,7 +225,7 @@ export const MainMenu: React.FC<MainMenuProps> = ({
 
       {/* Flat Control Hint Line (hidden on short mobile landscape so it never crowds buttons) */}
       <div className="hidden lg:block text-xs font-semibold text-white bg-slate-950/80 border border-white/15 px-3.5 py-1.5 rounded-lg w-fit shrink-0">
-        WASD Move · Mouse Aim · Click Shoot · Space Jump · R Reload · 1-4 Weapons · Mobile Touch Ready
+        WASD Move · Mouse Aim · Click Shoot · Space Jump · R Reload · 1-7 Weapons · M Map · T Chat
       </div>
     </div>
   );
@@ -302,18 +315,21 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
                     disabled={!isHost}
                     onClick={() => onChangeMode(m)}
                     className={`p-2.5 rounded-xl border text-left transition-colors ${
-                      m === 'race' ? 'col-span-2' : ''
-                    } ${
                       active
                         ? 'bg-amber-400 border-white text-slate-950'
                         : 'bg-slate-900 border-white/10 text-white hover:bg-slate-800 disabled:opacity-70'
                     }`}
                   >
-                    <div className="font-bold text-xs flex items-center justify-between">
+                    <div className="font-bold text-xs flex items-center justify-between gap-1">
                       <span>{GAME_MODES[m].name}</span>
                       {m === 'race' && (
                         <span className={`text-[10px] font-mono-nums ${active ? 'text-slate-900' : 'text-amber-300'}`}>
-                          2.25 km · 8 Karts
+                          2.25 km
+                        </span>
+                      )}
+                      {m === 'freeroam' && (
+                        <span className={`text-[10px] font-mono-nums ${active ? 'text-slate-900' : 'text-emerald-300'}`}>
+                          Open
                         </span>
                       )}
                     </div>
@@ -372,7 +388,7 @@ export const LobbyScreen: React.FC<LobbyScreenProps> = ({
               </div>
             )}
 
-            {room.settings.mode !== 'slipper' && room.settings.mode !== 'race' && (
+            {room.settings.mode !== 'slipper' && room.settings.mode !== 'race' && room.settings.mode !== 'freeroam' && (
               <div className="pt-2 border-t border-white/10 flex items-center justify-between">
                 <span className="text-xs font-semibold text-slate-200">Unlock All 4 Weapons at Start</span>
                 <button

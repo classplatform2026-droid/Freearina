@@ -16,6 +16,7 @@ import {
 import { createHazardStripeTexture } from '../game/textures';
 import { createSignTexture } from './textures';
 import { BatchCollector, RenderCache } from './renderCache';
+import { buildCentralFountain } from './fountain';
 
 export interface AnimatedWorldProps {
   movingPlatformMeshes: Array<{ def: (typeof MOVING_PLATFORMS)[number]; mesh: THREE.Mesh }>;
@@ -26,6 +27,7 @@ export interface AnimatedWorldProps {
   fountainJet: THREE.Mesh;
   roundabout: THREE.Group;
   statueTop: THREE.Group;
+  updateFountain: (elapsedSec: number, dt: number, burstActive: boolean) => void;
 }
 
 const _pObj = new THREE.Object3D();
@@ -187,54 +189,14 @@ export function buildPropsAndLandmarks(
 
   const hazardTex = createHazardStripeTexture(maxAniso);
 
-  // === 1. RIDICULOUS GOLDEN BANANA-DUCK STATUE FOUNTAIN (Central Square 0, 0) ===
-  const rimStoneMat = cache ? cache.stdMat(0xcbd5e1, { roughness: 0.65 }) : new THREE.MeshStandardMaterial({ color: 0xcbd5e1, roughness: 0.65 });
-  const rimBevel = new THREE.Mesh(
-    cache ? cache.torusGeo(3.25, 0.24, 8, 24) : new THREE.TorusGeometry(3.25, 0.24, 8, 24),
-    rimStoneMat
+  // === 1. GRAND CENTRAL FOUNTAIN & ROYAL PHOENIX-DUCK STATUE (Central Square 0, 0) ===
+  const { fountainJet, statueTop, updateFountain } = buildCentralFountain(
+    structTarget,
+    detailTarget,
+    maxAniso,
+    shadowTex,
+    cache
   );
-  rimBevel.rotation.x = Math.PI / 2;
-  rimBevel.position.set(0, 0.77, 0);
-  structTarget.add(rimBevel);
-
-  const waterDisc = new THREE.Mesh(
-    cache ? cache.cylGeo(3.0, 3.0, 0.16, 24) : new THREE.CylinderGeometry(3.0, 3.0, 0.16, 24),
-    cache ? cache.stdMat(0x38bdf8, { transparent: true, opacity: 0.85, roughness: 0.12, metalness: 0.25 }) : new THREE.MeshStandardMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.85, roughness: 0.12, metalness: 0.25 })
-  );
-  waterDisc.position.set(0, 0.76, 0);
-  structTarget.add(waterDisc);
-
-  const upperBowl = new THREE.Mesh(
-    cache ? cache.cylGeo(1.55, 1.1, 0.26, 16) : new THREE.CylinderGeometry(1.55, 1.1, 0.26, 16),
-    rimStoneMat
-  );
-  upperBowl.position.set(0, 2.75, 0);
-  structTarget.add(upperBowl);
-
-  const fountainJet = new THREE.Mesh(
-    cache ? cache.cylGeo(0.35, 0.7, 2.2, 10) : new THREE.CylinderGeometry(0.35, 0.7, 2.2, 10),
-    cache ? cache.stdMat(0xbae6fd, { transparent: true, opacity: 0.72, emissive: 0x0ea5e9, emissiveIntensity: 0.3 }) : new THREE.MeshStandardMaterial({ color: 0xbae6fd, transparent: true, opacity: 0.72, emissive: 0x0ea5e9, emissiveIntensity: 0.3 })
-  );
-  fountainJet.position.set(0, 3.6, 0);
-  structTarget.add(fountainJet);
-
-  const statueTop = new THREE.Group();
-  statueTop.position.set(0, 2.9, 0);
-  const goldMat = cache ? cache.stdMat(0xfacc15, { roughness: 0.22, metalness: 0.72 }) : new THREE.MeshStandardMaterial({ color: 0xfacc15, roughness: 0.22, metalness: 0.72 });
-  const duckBody = createRubberDuck();
-  duckBody.scale.setScalar(1.65);
-  duckBody.traverse((obj) => {
-    if ((obj as THREE.Mesh).isMesh) {
-      (obj as THREE.Mesh).material = goldMat;
-    }
-  });
-  const bananaCrown = new THREE.Mesh(
-    cache ? cache.torusGeo(0.45, 0.12, 8, 12, Math.PI) : new THREE.TorusGeometry(0.45, 0.12, 8, 12, Math.PI),
-    goldMat
-  );
-  bananaCrown.position.set(0, 1.55, 0.35);
-  statueTop.add(duckBody, bananaCrown);
-  structTarget.add(statueTop);
 
   // Market Stalls canopies & produce crates in Central Square (batched!)
   const stallPostMat = cache ? cache.stdMat(0x78350f, { roughness: 0.75 }) : new THREE.MeshStandardMaterial({ color: 0x78350f, roughness: 0.75 });
@@ -608,5 +570,6 @@ export function buildPropsAndLandmarks(
     fountainJet,
     roundabout,
     statueTop,
+    updateFountain,
   };
 }

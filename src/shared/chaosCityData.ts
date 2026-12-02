@@ -514,6 +514,8 @@ export const PROP_BOX_COLLIDERS: BoxCollider[] = [
   { id: 'prop-arc-hoops', x: 41.7, y: 0.04, z: 11.6, w: 1.45, h: 2.35, d: 1.35, kind: 'building' },
   { id: 'prop-arc-whackamole', x: 41.7, y: 0.04, z: 15.0, w: 1.35, h: 1.85, d: 1.35, kind: 'building' },
   { id: 'prop-arc-airhockey', x: 47.7, y: 0.04, z: 13.4, w: 1.32, h: 0.98, d: 2.24, kind: 'cover' },
+  // Weapon Shop Armory Counter (Market Street corner outside Banana Shop)
+  { id: 'prop-armory-counter', x: 21.8, y: 0.0, z: -6.4, w: 2.2, h: 1.15, d: 1.2, kind: 'cover' },
 ];
 
 // Solid cylindrical colliders for trees, rocks, lamps, silo, pillars, statues & playground disc

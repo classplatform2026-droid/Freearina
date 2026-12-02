@@ -17,6 +17,7 @@ import {
   VolumeX,
 } from 'lucide-react';
 import {
+  FREEROAM_WEAPON_ORDER,
   GAME_MODES,
   GameMode,
   KART_COLOR_PRESETS,
@@ -27,6 +28,7 @@ import {
   WEAPON_ORDER,
   WEAPONS,
   WeaponId,
+  isMeleeWeapon,
 } from '../shared/gameConfig';
 import { LocalHudSnapshot } from '../game/ChaosEngine';
 import { HudPreferences } from '../shared/hudPreferences';
@@ -90,6 +92,7 @@ function getShortModeLabel(mode: 'multiplayer' | 'practice' | 'explore', gameMod
   if (gameMode === 'team') return 'Team';
   if (gameMode === 'knockout') return 'KO';
   if (gameMode === 'race') return 'Grand Prix';
+  if (gameMode === 'freeroam') return 'Free Roam';
   return GAME_MODES[gameMode].name;
 }
 
@@ -384,7 +387,9 @@ export const GameHUD: React.FC<GameHUDProps> = ({
                     <span className="font-mono-nums font-bold text-white whitespace-nowrap">{hud.practiceScore} Hits</span>
                   ) : (
                     <>
-                      <span className="font-mono-nums font-bold text-white whitespace-nowrap">{formatClock(timeRemaining)}</span>
+                      <span className="font-mono-nums font-bold text-white whitespace-nowrap">
+                        {gameMode === 'freeroam' ? '∞' : formatClock(timeRemaining)}
+                      </span>
                       {roomCode && (
                         <>
                           <span className="text-white/30 hidden xs:inline sm:inline" aria-hidden="true">·</span>
@@ -483,7 +488,7 @@ export const GameHUD: React.FC<GameHUDProps> = ({
                       </span>
                     ) : (
                       <span className="font-mono-nums font-bold text-white">
-                        {hud.weapon === 'slipper' ? 'MELEE' : `${hud.ammo}/${hud.maxAmmo}`}
+                        {isMeleeWeapon(hud.weapon) ? 'MELEE' : `${hud.ammo}/${hud.maxAmmo}`}
                       </span>
                     )}
                   </span>
@@ -764,7 +769,7 @@ export const GameHUD: React.FC<GameHUDProps> = ({
           style={surfaceStyle}
           className="absolute bottom-4 right-4 flex items-center gap-1 pointer-events-auto"
         >
-          {WEAPON_ORDER.map((wId, idx) => {
+          {(gameMode === 'freeroam' ? FREEROAM_WEAPON_ORDER : WEAPON_ORDER).map((wId, idx) => {
             const unlocked = hud.unlockedWeapons.includes(wId);
             const active = hud.weapon === wId;
             return (

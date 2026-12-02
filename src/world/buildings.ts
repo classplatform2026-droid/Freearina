@@ -307,6 +307,7 @@ export function buildBuildingsAndDoors(scene: THREE.Scene, maxAniso: number, cac
   const unitBoxGeo = cache ? cache.boxGeo(1, 1, 1) : new THREE.BoxGeometry(1, 1, 1);
   for (const box of MAP_BOXES) {
     if (box.kind === 'fence') continue;
+    if (box.id === 'sq-fountain-base' || box.id === 'sq-fountain-pedestal') continue;
     const geo = cache ? cache.boxGeo(box.w, box.h, box.d) : new THREE.BoxGeometry(box.w, box.h, box.d);
     let mat: THREE.Material;
     if (box.id === 'sq-plaza-pad') {
